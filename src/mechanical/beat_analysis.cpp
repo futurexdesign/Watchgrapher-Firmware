@@ -1199,8 +1199,8 @@ void update_span_reading(double fs_true, uint32_t vph, double t_last) {
         kSpanWindowMinAccepted * static_cast<double>(kBeatSpanWindowBlocks) *
         static_cast<double>(vph) / 3600.0);
     beat_span_window_t win[kBeatSpanMaxWindows];
-    double rate[kBeatSpanMaxWindows];
-    bool independent[kBeatSpanMaxWindows];
+    double rate[kBeatSpanMaxWindows] = {};
+    bool independent[kBeatSpanMaxWindows] = {};
     const uint32_t n =
         beat_span_windows(&g_span, blocks, min_beats, win, kBeatSpanMaxWindows);
     for (uint32_t i = 0; i < n; i++) {
