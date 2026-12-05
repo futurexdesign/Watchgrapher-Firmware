@@ -64,7 +64,7 @@ Impact = predicted effect on the readings a user sees (rate, amplitude, beat err
   1. While no template exists: take the drop as the envelope peak (by 0.5 ms strength, as today) and record the shape, aligned on that peak, into the **template accumulator** (mean of the first 16 good beats, per side, then an exponential update at 1/32 per beat). Span −20 ms … +8 ms = 672 samples at 24 kHz, int16, per side: 2.7 KB for both.
   2. With a template: cross-correlate the template against the window over ±2 ms of lag (±48 lags × 672 = 32 k MACs per beat; at 10 beats/s ≈ 0.3 M MACs/s, under 2 % of core 0), take the best lag, refine it with a parabolic fit to the three best correlation values (sub-sample), and report a **quality** = normalised correlation (0..1). Beats below 0.4 are not used for timing (OTG's figure; tuned on the clips).
   3. The beat's timestamp for the fit becomes the drop time (template lag + the template's own drop half-height crossing, so the timestamp is a physical landmark, not an arbitrary alignment point).
-- **beat_analysis:** a new parameter `timingLandmark` (`unlock` | `drop`), default `unlock` until item 1 passes, then `drop`. Lock still comes from the median interval (unchanged). The fit sees drop times.
+- **beat_analysis:** `timingLandmark` selects `0` (unlock) or `1` (hybrid drop, the default). Lock comes from the median interval. The fit uses unlock times while the templates learn and drop times after handover.
 - **Matched filter (§13.4):** becomes redundant: the template *is* a learned beat shape, used better (timing, not just a veto). Retire `matchedFilter` once item 1 ships, rather than doing A11.
 
 **Costs.** RAM ≈ 1.9 KB (ring) + 2.7 KB (templates) + 2 KB (correlation scratch, could reuse the event wave buffer) ≈ **6.6 KB**: more than `pico2w_pcm1808`'s 5.8 KB headroom under BLD-02. Options, decided in review: raise BLD-02 (it is our own 50 % budget, not a hardware limit; 512 KB SRAM), or pay for it by retiring the matched filter (~0.6 KB), the JSON `beats` encoder's 32-beat scratch (1.3 KB, the user's "first to go" rule), and the 64-sample event wave (0.25 KB, replaced by the ring). CPU: per-sample filter + envelope ≈ 20 % more than today's analysis cost; per-beat correlation as above. Both measured with `getTiming` on the board.
@@ -128,13 +128,19 @@ Impact = predicted effect on the readings a user sees (rate, amplitude, beat err
 
 **Protocol:** `getBeat.avgLong` keeps its fields (values now from the span fit); adds `rateUncertaintySDay`, `rateP5SDay`, `rateP95SDay`, `beatsUsed`. **Checks:** generated scenarios with known rate and a slow drift: span rate error < 0.05 s/d; ± covers truth ~68 % of the time over many seeds.
 
+**Status (implemented).** Sufficient statistics drive the span fit; uncertainty, P5/P95 and support counts are exposed. `tests/run_all.sh` covers known-rate truth, drift and cuts (`dsp-host-span-*`, `dsp-host-support-*`). The corresponding rate spread and support chips are displayed in the web timing panel. Board measurement on the current image remains open apart from the ST3600 drop-mode recheck.
+
 ### Item 6: detection front end and knock gating
 
 **Why.** OTG high-passes above 1.5 kHz and silences knocks (bursts with > 2× a typical tick's energy, shorter than 0.1 s). On real pickups, handling noise and bench knocks are frequent; on our clean clips the effect is small, hence sixth despite being important in the field. **Overlap:** item 1 brings the 1.5 kHz high-pass and envelope; this item adds the **knock gate** in stage B (reject a beat whose envelope energy exceeds 2× the running median of accepted beats) and makes stage A's threshold run on the envelope. `BLE_TRANSPORT_PLAN.md` §13's `detectFilter` (notch + linear-phase FIR band-pass, delay-compensated) becomes the configurable front end ahead of the envelope: keep its design, drop its separate matched-filter work (A11, see item 1). **Checks:** generated knock and hum scenarios: no knock timed as a beat; rate unaffected; hum scenarios with the notch.
 
+**Status (implemented).** The knock gate (`beatRate.knockRatio`, `knocksRejected`), the switchable envelope gate for stage A (`eventDetect.detectSource`) and the `detectFilter` block are in; the matched filter stays retired. Deviations from the text above: (1) the default ratio is 2.3, not 2, because genuine ticks of the recorded NH35 and 8215 clips reach 2.15x the median while the generated knocks start at 2.48x; (2) stage A still gates on raw `|x|` by default (`detectSource` 0): on the envelope the handling noise of `g_change_21600_28800` yields a handful of events, the no-watch rule reacts seconds late and the watch-change rows fail (the envelope does lock `g_21600_hum60`, but `detectFilter` with notch 60 and the narrow FIR does so without that cost); (3) a refused knock still counts toward the no-watch rule as a miss. Host rows: `dsp-host-knock-gate-*`, `dsp-host-hum60-detect-filter`, `dsp-host-detect-filter-*`.
+
 ### Item 7: averaging-window semantics and the display (small)
 
 OTG's chips ("6 s of beats", "540 of 600 beats", "amplitude read from 4 of 15 windows") make the reading's support visible. Add `beatsUsed`, `beatsExpected`, `windowsUsed` to `getBeat` (most come from items 2 and 5) and show them in the web app. Low effort once items 2 and 5 exist.
+
+**Status (implemented).** `beatsExpected`, `windowsUsed` and `windowsTotal` are available for the long average; the web panel shows beat and window support chips. Host rows `dsp-host-support-*` pass. The W5 `detectFilter` controls and capability-aware pipeline graph are also implemented and covered in the web simulator tests.
 
 ### Item 8: beat-error angle and small exactness fixes (trivial)
 
@@ -172,18 +178,18 @@ Every firmware task: host rows in `tests/run_all.sh` that fail before and pass a
 ## 5. Interaction with existing plans and fields
 
 - **BLE plan §13** (detection pre-filter A10, matched-filter fixes A11, synthetic impairments A12, timing stats A13): A10's `detectFilter` becomes item 6's front end; **A11 is superseded** by item 1's template (retire `matchedFilter`); A12 (synthetic impairments: hum, noise, clicks) is still useful and partly covered by T0a; A13 unchanged.
-- **Protocol:** all additions are new fields; `v` / `protocolVersion` stay 1. `timingLandmark` and the shape-window method are parameters, so the old behaviour stays selectable for A/B on hardware until the new one is accepted.
+- **Protocol:** all additions are new fields; `v` / `protocolVersion` stay 1. Set `timingLandmark` to `0` to select unlock timing for A/B on hardware.
 - **Packed beats** (`beatsPacked`): per-beat records keep their layout; the timestamp they carry follows `timingLandmark` (documented). A `flags` bit for "drop-timed" can be added in format 2 if hosts need it.
 - **RAM:** items 1 + 2 + 5 add ≈ 6.6 + 2.7…5.4 + 1…4.3 KB. Decide in review whether to raise BLD-02 or retire the matched filter and the JSON `beats` encoder first.
 
 ## 6. Decisions (2026-11-23)
 
 - **RAM:** BLD-02 raised to 60 % (314,572 B on the W builds), and the matched filter is retired (superseded by item 1's template). The JSON `beats` stream stays.
-- **Default timing:** hybrid. Drop mode starts with unlock-timed readings while the templates learn, then hands over to drop timing on the fly (the fit's points are shifted onto the drop time base; not a cut).
+- **Default timing:** `timingLandmark` is `1` (hybrid drop). Readings start on unlock times while the templates learn. At handover the fit's points are shifted onto the drop time base and the stretch continues. `timingLandmark` `0` selects unlock timing for the entire stretch.
 
 ## 7. Open questions for the user (original)
 
-1. **Default landmark:** switch rate timing to the drop once item 1 passes, or keep the unlock as default and offer the drop as an option?
+1. **Default landmark (resolved):** hybrid drop is the default. See §6.
 2. **RAM budget:** raise BLD-02 (our 50 % rule) or pay for the new buffers by retiring the matched filter and the JSON `beats` encoder?
 3. **Settling time** after a watch change (OTG: 20 s, not read): default on for standalone use, off for USB-mic use?
 4. **More recordings:** the results file lists three "On_Off" recordings (`21600BPH_NH35_On_Off45_on60.wav` etc.) that were not in the folder. They exercise cuts and re-locks (item 4); can they be added?

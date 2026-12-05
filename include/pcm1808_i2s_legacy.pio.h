@@ -13,7 +13,7 @@
 // -------------- //
 
 #define pcm1808_i2s_rx_wrap_target 0
-#define pcm1808_i2s_rx_wrap 16
+#define pcm1808_i2s_rx_wrap 18
 #define pcm1808_i2s_rx_pio_version 0
 
 #define pcm1808_i2s_rx_BCK_GPIO 2
@@ -27,26 +27,28 @@ static const uint16_t pcm1808_i2s_rx_program_instructions[] = {
     0x2003, //  1: wait   0 gpio, 3
     0x2002, //  2: wait   0 gpio, 2
     0x2082, //  3: wait   1 gpio, 2
-    0xe03f, //  4: set    x, 31
+    0xe03e, //  4: set    x, 30
     0x2002, //  5: wait   0 gpio, 2
     0x2082, //  6: wait   1 gpio, 2
     0x4001, //  7: in     pins, 1
     0x0045, //  8: jmp    x--, 5
-    0x2083, //  9: wait   1 gpio, 3
-    0x2002, // 10: wait   0 gpio, 2
-    0x2082, // 11: wait   1 gpio, 2
-    0xe03f, // 12: set    x, 31
-    0x2002, // 13: wait   0 gpio, 2
-    0x2082, // 14: wait   1 gpio, 2
-    0x4001, // 15: in     pins, 1
-    0x004d, // 16: jmp    x--, 13
+    0x4061, //  9: in     null, 1
+    0x2083, // 10: wait   1 gpio, 3
+    0x2002, // 11: wait   0 gpio, 2
+    0x2082, // 12: wait   1 gpio, 2
+    0xe03e, // 13: set    x, 30
+    0x2002, // 14: wait   0 gpio, 2
+    0x2082, // 15: wait   1 gpio, 2
+    0x4001, // 16: in     pins, 1
+    0x004e, // 17: jmp    x--, 14
+    0x4061, // 18: in     null, 1
             //     .wrap
 };
 
 #if !PICO_NO_HARDWARE
 static const struct pio_program pcm1808_i2s_rx_program = {
     .instructions = pcm1808_i2s_rx_program_instructions,
-    .length = 17,
+    .length = 19,
     .origin = -1,
     .pio_version = pcm1808_i2s_rx_pio_version,
 #if PICO_PIO_VERSION > 0

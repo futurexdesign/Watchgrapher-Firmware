@@ -167,6 +167,155 @@ void Highpass4::process(const float *in, float *out, std::size_t n) noexcept {
 }
 
 /*
+ * scipy's butter(8, fc, "low", fs=fs, output="sos"):
+ *  1. buttap(8): poles exp(iπ(2k+9)/16), k = 0..7; the upper-half-plane
+ *     ones are k = 0..3 (101.25° .. 168.75°), the rest their conjugates;
+ *  2. pre-warp as for the high-pass: ωc = 2·fs·tan(π·fc/fs);
+ *  3. lp2lp_zpk: p -> ωc·p, gain ωc^8 (no finite zeros);
+ *  4. bilinear_zpk: z = (2fs + p)/(2fs - p); the eight zeros at infinity
+ *     land on z = -1 and the gain becomes ωc^8 / Π(2fs - p), which over
+ *     conjugate pairs is ωc^8 / Π|2fs - p|²: unity at DC.
+ * Each section is b = g·[1, 2, 1], a = [1, -2·Re z, |z|²]; zpk2sos
+ * ("nearest", all zeros equal) orders the pole pairs by distance to the
+ * unit circle, nearest last, with the gain in the first section.
+ */
+std::optional<std::array<Biquad, 4>>
+design_butterworth_lowpass8(double fs_hz, double fc_hz) noexcept {
+  if (!(fs_hz > 0.0) || !(fc_hz > 0.0) || !(fc_hz < 0.5 * fs_hz)) {
+    return std::nullopt;
+  }
+  const double two_fs = 2.0 * fs_hz;
+  const double wc = two_fs * std::tan(kPi * fc_hz / fs_hz);
+  std::array<double, 4> zr{};
+  std::array<double, 4> zi{};
+  double denom_prod = 1.0; // Π over all eight poles of |2fs - p|, paired
+  for (std::size_t k = 0; k < 4; k++) {
+    const double theta = kPi * (2.0 * static_cast<double>(k) + 9.0) / 16.0;
+    const double pr = wc * std::cos(theta); // p = wc·e^{iθ}
+    const double pim = wc * std::sin(theta);
+    const double ar = two_fs + pr; // A = 2fs + p
+    const double br = two_fs - pr; // B = 2fs - p (imaginary part -pim)
+    const double bi = -pim;
+    const double b2 = br * br + bi * bi;
+    zr[k] = (ar * br + pim * bi) / b2;
+    zi[k] = (pim * br - ar * bi) / b2;
+    denom_prod *= b2;
+  }
+  const double gain = std::pow(wc, 8) / denom_prod;
+  // Order by |z|², ascending: the pair nearest the unit circle goes last.
+  std::array<std::size_t, 4> order{0u, 1u, 2u, 3u};
+  std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+    return zr[a] * zr[a] + zi[a] * zi[a] < zr[b] * zr[b] + zi[b] * zi[b];
+  });
+  std::array<Biquad, 4> out{};
+  for (std::size_t i = 0; i < 4; i++) {
+    const std::size_t k = order[i];
+    const double g = (i == 0) ? gain : 1.0;
+    out[i].b0 = g;
+    out[i].b1 = 2.0 * g;
+    out[i].b2 = g;
+    out[i].a1 = -2.0 * zr[k];
+    out[i].a2 = zr[k] * zr[k] + zi[k] * zi[k];
+  }
+  return out;
+}
+
+/* scipy.signal.iirnotch: w0 and bw are scipy's normalised values times π. */
+std::optional<Biquad> design_iirnotch(double fs_hz, double f0_hz,
+                                      double q) noexcept {
+  if (!(fs_hz > 0.0) || !(f0_hz > 0.0) || !(f0_hz < 0.5 * fs_hz) ||
+      !(q > 0.0)) {
+    return std::nullopt;
+  }
+  const double w0 = kTwoPi * f0_hz / fs_hz;
+  const double bw = w0 / q;
+  const double g = 1.0 / (1.0 + std::tan(0.5 * bw));
+  const double c = std::cos(w0);
+  Biquad b{};
+  b.b0 = g;
+  b.b1 = -2.0 * g * c;
+  b.b2 = g;
+  b.a1 = -2.0 * g * c;
+  b.a2 = 2.0 * g - 1.0;
+  return b;
+}
+
+/* Pass-through until configured: one section with b0 = 1. */
+MotorFilter::MotorFilter() noexcept {
+  sections_.fill(Biquad{});
+  count_ = 1u;
+  load_cmsis_coeffs();
+}
+
+/* Everything is designed before anything is stored, so a refused
+ * configuration leaves the previous one in place. */
+bool MotorFilter::configure(double fs_hz,
+                            const MotorFilterConfig &cfg) noexcept {
+  const auto hp = design_butterworth_highpass4(fs_hz, cfg.highpass_hz);
+  if (!hp || cfg.lowpass_hz < 0.0 || cfg.notch_hz < 0.0) {
+    return false;
+  }
+  std::optional<std::array<Biquad, 4>> lp;
+  if (cfg.lowpass_hz > 0.0) {
+    lp = design_butterworth_lowpass8(fs_hz, cfg.lowpass_hz);
+    if (!lp) {
+      return false;
+    }
+  }
+  std::optional<Biquad> notch;
+  if (cfg.notch_hz > 0.0) {
+    notch = design_iirnotch(fs_hz, cfg.notch_hz, cfg.notch_q);
+    if (!notch) {
+      return false;
+    }
+  }
+  std::array<Biquad, kMaxSections> sec{};
+  std::size_t n = 0u;
+  for (const Biquad &b : *hp) {
+    sec[n++] = b;
+  }
+  if (lp) {
+    for (const Biquad &b : *lp) {
+      sec[n++] = b;
+    }
+  }
+  if (notch) {
+    sec[n++] = *notch;
+  }
+  cfg_ = cfg;
+  sections_ = sec;
+  count_ = n;
+  load_cmsis_coeffs();
+  return true;
+}
+
+/* Same CMSIS layout and sign flip as Highpass4::load_cmsis_coeffs(). */
+void MotorFilter::load_cmsis_coeffs() noexcept {
+  for (std::size_t i = 0; i < count_; i++) {
+    const Biquad &b = sections_[i];
+    coeffs_[i * 5 + 0] = static_cast<float>(b.b0);
+    coeffs_[i * 5 + 1] = static_cast<float>(b.b1);
+    coeffs_[i * 5 + 2] = static_cast<float>(b.b2);
+    coeffs_[i * 5 + 3] = static_cast<float>(-b.a1);
+    coeffs_[i * 5 + 4] = static_cast<float>(-b.a2);
+  }
+  state_.fill(0.f);
+  arm_biquad_cascade_df1_init_f32(&inst_, static_cast<uint8_t>(count_),
+                                  coeffs_.data(), state_.data());
+}
+
+void MotorFilter::reset() noexcept { state_.fill(0.f); }
+
+void MotorFilter::process(const float *in, float *out, std::size_t n) noexcept {
+  if (n == 0u) {
+    return;
+  }
+  inst_.pCoeffs = coeffs_.data();
+  inst_.pState = state_.data();
+  arm_biquad_cascade_df1_f32(&inst_, in, out, static_cast<uint32_t>(n));
+}
+
+/*
  * f/fs = num/(den·fs) reduced by the gcd in 64-bit (den·fs <= 2^32·2^17).
  * Examples: 64 Hz at 48 kHz is 1/750; 1024/3 Hz at 48 kHz is 1024/144000 =
  * 8/1125; 32768 Hz at 96 kHz is 128/375. f >= fs is refused: as a carrier

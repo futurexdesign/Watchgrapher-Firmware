@@ -58,10 +58,11 @@ void display_ui_get_status(display_ui_status_t *out);
  */
 void display_ui_set_contrast(uint8_t level);
 
-/** Frame period in ms (clamped 100..5000); default 500 (2 Hz). Safe from core 0. */
+/** Overrides the automatic frame period (50 ms for live USB meters, 500 ms
+ * otherwise). Clamped to 100..5000 ms. Safe from core 0. */
 void display_ui_set_period_ms(uint32_t ms);
 
-/** Current contrast / period settings (either pointer may be NULL). */
+/** Current contrast and effective frame period (either pointer may be NULL). */
 void display_ui_get_settings(uint8_t *contrast, uint32_t *period_ms);
 
 /** Core 1 setup1(): configures the I²C bus. */

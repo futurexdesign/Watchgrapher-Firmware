@@ -349,6 +349,8 @@ const std::vector<Scenario> &scenarios() {
          ble_conn(s);
          s.pps_locked = true;
          locked(s, 28800u, 12.3f, 285.0f, 0.4f);
+         s.audio_in = {0.25f, 0.06f};
+         s.audio_out = {0.8f, 0.2f};
        }},
       {"usb_02_listening", "USB mode, listening: status stays in the header",
        [](ui_snapshot_t &s) {
@@ -361,6 +363,8 @@ const std::vector<Scenario> &scenarios() {
          s.quartz.mode = DSP_QUARTZ_MODE_MOTOR;
          s.quartz.calibrated = true;
          running(s);
+         s.audio_in = {0.5f, 0.12f};
+         s.audio_out = {0.5f, 0.12f};
        }},
       // --- Quartz: LCD and fork -------------------------------------------
       {"lcd_01_searching", "LCD: pattern search, f0 not found yet",
@@ -412,6 +416,10 @@ bool write_pbm(const char *path) {
   const Adafruit_SH1107 *p = Adafruit_SH1107::last();
   if (p == nullptr) {
     std::fprintf(stderr, "no panel was created\n");
+    return false;
+  }
+  if (!p->panel_matches_frame()) {
+    std::fprintf(stderr, "I2C writes did not reproduce the rendered frame\n");
     return false;
   }
   std::FILE *f = std::fopen(path, "w");
@@ -478,6 +486,42 @@ int main(int argc, char **argv) {
     g_snap.locked = true;
     g_snap.avg.rate_s_day = final_rate;
     display_ui_loop();
+  } else if (std::string_view(sc->name) == "usb_01_locked") {
+    display_ui_loop();
+    const auto *panel = Adafruit_SH1107::last();
+    constexpr std::size_t kFrameBytes = 128 * 128 / 8;
+    if (!panel || panel->data_bytes() != kFrameBytes || !panel->panel_matches_frame()) {
+      std::fprintf(stderr, "Initial OLED frame was incomplete\n");
+      return 1;
+    }
+    display_ui_loop();
+    if (panel->data_bytes() != kFrameBytes) {
+      std::fprintf(stderr, "Unchanged OLED frame was sent again\n");
+      return 1;
+    }
+    const float peak = g_snap.audio_in.peak;
+    g_snap.audio_in.peak = 0.5f;
+    display_ui_loop();
+    const std::size_t delta_bytes = panel->data_bytes() - kFrameBytes;
+    if (delta_bytes == 0 || delta_bytes >= kFrameBytes || !panel->panel_matches_frame()) {
+      std::fprintf(stderr, "OLED peak update did not send a partial frame\n");
+      return 1;
+    }
+    std::printf("USB peak update sent %zu of %zu display bytes\n", delta_bytes, kFrameBytes);
+    g_snap.audio_in.peak = peak;
+    display_ui_loop();
+    if (panel->data_bytes() != kFrameBytes + delta_bytes) {
+      std::fprintf(stderr, "OLED peak marker fell during its hold\n");
+      return 1;
+    }
+    const std::uint32_t release_start_ms = g_now_ms;
+    while (g_now_ms - release_start_ms < 800u) {
+      display_ui_loop();
+    }
+    if (panel->data_bytes() == kFrameBytes + delta_bytes) {
+      std::fprintf(stderr, "OLED peak marker did not fall after its hold\n");
+      return 1;
+    }
   } else {
     for (int frame = 0; frame < 4; frame++) {
       display_ui_loop();

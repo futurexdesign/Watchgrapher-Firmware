@@ -27,9 +27,39 @@ constexpr uint32_t kMaxPulses = 8u;
  */
 constexpr uint32_t kStrengthMax = 64u;
 
-/** EMA of accepted event peaks (for the min-peak gate). */
-float g_tick_peak_ema = 0.05f;
+/**
+ * Longest look-ahead delay in samples (0.25 ms at up to 256 kHz): the ring
+ * that holds the raw samples while the envelope runs ahead of them.
+ */
+constexpr uint32_t kLookaheadMax = 64u;
+/**
+ * Look-ahead of the envelope gate (ms). The envelope (0.2 ms boxcar behind a
+ * 1.5 kHz high-pass) reacts a few samples after the first rise of a tick, so
+ * the detector consumes the raw samples this much later than the envelope: the
+ * gate then opens ahead of the first pulse, which stays in the window and
+ * keeps its unlock landmark. Event indices stay on raw sample time.
+ */
+constexpr float kLookaheadMs = 0.25f;
+/**
+ * Start value of the event-peak EMA (envelope units; the raw start is 0.05
+ * FS). A tick's envelope peak is about 0.3 to 0.4 of its raw peak.
+ */
+constexpr float kEnvPeakEmaInit = 0.02f;
+constexpr float kRawPeakEmaInit = 0.05f;
+
+/** EMA of accepted event peaks of the gate signal (for the min-peak gate). */
+float g_tick_peak_ema = kRawPeakEmaInit;
 float g_event_energy = 0.f;
+/** Sum of the gate signal squared over the open window. */
+float g_event_env_energy = 0.f;
+/** Highest gate value of the open window. */
+float g_event_gate_peak = 0.f;
+/** The previous call read the envelope. */
+bool g_env_mode = false;
+/** Raw {@code |x|} samples awaiting the envelope's look-ahead. */
+float g_delay[kLookaheadMax];
+uint32_t g_delay_len = 0;
+uint32_t g_delay_pos = 0;
 
 bool g_in_event = false;
 uint64_t g_event_start = 0;
@@ -153,19 +183,29 @@ void push_pulse(uint64_t idx, float frac, float amp, float strength,
 
 } // namespace
 
-void tick_detect_reset() {
+void tick_detect_abort_event() {
   g_in_event = false;
   g_below_count = 0;
   g_event_energy = 0.f;
+  g_event_env_energy = 0.f;
+  g_event_gate_peak = 0.f;
   g_pulse_n = 0;
   g_have_prev = false;
   g_have_prev2 = false;
-  g_tick_peak_ema = 0.05f;
+}
+
+void tick_detect_reset() {
+  tick_detect_abort_event();
+  g_tick_peak_ema = g_env_mode ? kEnvPeakEmaInit : kRawPeakEmaInit;
   g_strength_sum = 0.f;
   g_strength_pos = 0;
   for (float &v : g_strength_ring) {
     v = 0.f;
   }
+  for (float &v : g_delay) {
+    v = 0.f;
+  }
+  g_delay_pos = 0;
 }
 
 bool tick_detect_in_event() { return g_in_event; }
@@ -173,9 +213,21 @@ bool tick_detect_in_event() { return g_in_event; }
 void tick_detect_block(const float *x, uint32_t n, uint64_t base,
                        const tick_detect_block_params_t &params,
                        tick_detect_event_fn on_event) {
+  const bool use_env = params.env != nullptr;
+  if (use_env != g_env_mode) {
+    /* Another signal: the open window and the peak history are in the old
+     * units. */
+    g_env_mode = use_env;
+    tick_detect_abort_event();
+    g_tick_peak_ema = use_env ? kEnvPeakEmaInit : kRawPeakEmaInit;
+  }
+  /* Raw domain: pulse floor and the confidence figure. Gate domain: the signal
+   * that opens and closes the window ({@code |x|} or the envelope). */
   const float thr_open = params.thr_open;
   const float thr_close = thr_open * 0.35f;
-  const float min_peak = fmaxf(thr_open, 0.25f * g_tick_peak_ema);
+  const float gate_open = use_env ? params.env_open : thr_open;
+  const float gate_close = gate_open * 0.35f;
+  const float min_peak = fmaxf(gate_open, 0.25f * g_tick_peak_ema);
   const auto fs = static_cast<float>(params.source_hz);
   auto preroll = static_cast<uint32_t>(params.preroll_ms * 0.001f * fs);
   auto tail = static_cast<uint32_t>(params.tail_ms * 0.001f * fs);
@@ -186,19 +238,45 @@ void tick_detect_block(const float *x, uint32_t n, uint64_t base,
     pulse_refrac = 1u;
   }
   strength_configure(fs);
+  uint32_t look = 0;
+  if (use_env) {
+    look = static_cast<uint32_t>(kLookaheadMs * 0.001f * fs + 0.5f);
+    look = look > kLookaheadMax ? kLookaheadMax : look;
+  }
+  if (look != g_delay_len) {
+    g_delay_len = look;
+    g_delay_pos = 0;
+    for (float &v : g_delay) {
+      v = 0.f;
+    }
+  }
 
   for (uint32_t i = 0; i < n; i++) {
     float a = fabsf(x[i]);
-    uint64_t idx = base + i;
+    if (look != 0u) {
+      /* Take the sample from {@code look} samples ago; the envelope of
+       * {@code x[i]} is its look-ahead. */
+      const float newest = a;
+      a = g_delay[g_delay_pos];
+      g_delay[g_delay_pos] = newest;
+      g_delay_pos = (g_delay_pos + 1u == look) ? 0u : g_delay_pos + 1u;
+      if (base + i < look) {
+        continue; /* before sample 0 */
+      }
+    }
+    const uint64_t idx = base + i - look;
+    const float gate = use_env ? params.env[i] : a;
     const float strength = strength_update(a);
     if (!g_in_event) {
-      if (a > thr_open) {
+      if (gate > gate_open) {
         g_in_event = true;
         g_event_start = (idx > preroll) ? (idx - preroll) : 0;
         g_event_onset = idx;
         g_event_peak_idx = idx;
         g_event_peak = a;
+        g_event_gate_peak = gate;
         g_event_energy = a * a;
+        g_event_env_energy = gate * gate;
         g_below_count = 0;
         g_pulse_n = 0;
         g_last_pulse_idx = 0;
@@ -210,9 +288,13 @@ void tick_detect_block(const float *x, uint32_t n, uint64_t base,
       }
     } else {
       g_event_energy += a * a;
+      g_event_env_energy += gate * gate;
       if (a > g_event_peak) {
         g_event_peak = a;
         g_event_peak_idx = idx;
+      }
+      if (gate > g_event_gate_peak) {
+        g_event_gate_peak = gate;
       }
 
       /* Three-point local max → candidate unlock / impulse / drop pulse. */
@@ -229,14 +311,14 @@ void tick_detect_block(const float *x, uint32_t n, uint64_t base,
       g_prev_idx = idx;
       g_have_prev = true;
 
-      if (a < thr_close) {
+      if (gate < gate_close) {
         g_below_count++;
       } else {
         g_below_count = 0;
       }
       const auto dur = static_cast<uint32_t>(idx - g_event_start);
       if (g_below_count > tail || dur >= max_event) {
-        if (g_event_peak >= min_peak) {
+        if (g_event_gate_peak >= min_peak) {
           /* Flush a trailing local max if still rising into silence. */
           if (g_have_prev) {
             const float pulse_thr = fmaxf(thr_close, 0.25f * g_event_peak);
@@ -259,6 +341,7 @@ void tick_detect_block(const float *x, uint32_t n, uint64_t base,
           ev.snr_db = 20.f * log10f(fmaxf(g_event_peak, 1e-9f) /
                                     fmaxf(params.noise_floor, 1e-9f));
           ev.energy = g_event_energy;
+          ev.env_energy = g_event_env_energy;
           ev.confidence = fminf(1.f, g_event_peak / (thr_open + 1e-9f) / 4.f);
 
           /* Unlock = first pulse; drop = strongest pulse (Witschi
@@ -296,14 +379,9 @@ void tick_detect_block(const float *x, uint32_t n, uint64_t base,
           }
 
           on_event(ev);
-          g_tick_peak_ema = 0.9f * g_tick_peak_ema + 0.1f * g_event_peak;
+          g_tick_peak_ema = 0.9f * g_tick_peak_ema + 0.1f * g_event_gate_peak;
         }
-        g_in_event = false;
-        g_below_count = 0;
-        g_event_energy = 0.f;
-        g_pulse_n = 0;
-        g_have_prev = false;
-        g_have_prev2 = false;
+        tick_detect_abort_event();
       }
     }
   }

@@ -67,7 +67,8 @@ export type DspBlockKey =
   | 'notch'
   | 'agc'
   | 'firBank'
-  | 'spectrum';
+  | 'spectrum'
+  | 'detectFilter';
 
 /** filterBank.preset: 0=off, 1=wide, 2=medium, 3=narrow. */
 export type FilterPreset = 0 | 1 | 2 | 3;
@@ -97,6 +98,25 @@ export interface EventDetectParams {
   threshold: number;
   prerollMs: number;
   tailMs: number;
+  /**
+   * What stage A gates on: 0 = raw |x| of the detector input (default), 1 = the
+   * 1.5 kHz high-pass envelope (immune to hum and rumble, but handling noise
+   * gives few events, so the no-watch rule is slower). Changing it drops the
+   * event in progress. Not persisted.
+   */
+  detectSource?: 0 | 1;
+}
+
+/**
+ * detectFilter: the detector's own notch + 65-tap FIR, in front of noiseFloor
+ * and eventDetect (never the process-path blocks). The block is disabled by
+ * default and disabled it is the raw input bit for bit. Delay compensated.
+ */
+export interface DetectFilterParams {
+  /** 0 (off), 50 or 60. */
+  notchHz: 0 | 50 | 60;
+  /** 0 bypass, 1 wide (default), 2 medium, 3 narrow. */
+  preset: FilterPreset;
 }
 
 export interface SoftGateParams {
@@ -134,26 +154,34 @@ export interface BeatRateParams {
   windowS?: number;
   /**
    * Integration time of {@link DspBeatRate.avgLong} in seconds, 1..60.
-   * Default 10. Also the averaging shown on the OLED. Not persisted.
+   * Default 10. Also the averaging shown on the OLED. The span fit uses at
+   * least 5 s of beats, and the uncertainty / spread of
+   * {@link DspBeatSpanWindow} need about 20 s / 15 s. Not persisted.
    */
   avgS?: number;
   /**
-   * Landmark timed for the rate fit: 0 = unlock (default), 1 = drop. The drop
-   * is timed by a learned beat template (16 beats per side, then 1/32 updates)
-   * and gives much lower jitter; the fit runs on unlock times until the
-   * templates are learned, then hands over to drop times (see
-   * {@link DspBeatRate.timingSource}).
-   * Beat error then comes from drop times and includes any difference in lift
-   * between the two sides. Changing it restarts the fit and the averages.
+   * Landmark timed for the rate fit. 0 = unlock, 1 = hybrid drop (default).
+   * In hybrid mode the fit runs on unlock times until the beat templates are
+   * learned (16 beats per side), then hands over to drop times (see
+   * {@link DspBeatRate.timingSource}). Changing this parameter restarts the
+   * fit and the averages. See {@link DspBeatRate.beatErrorSource} for the
+   * source of beat error in hybrid mode.
    */
   timingLandmark?: 0 | 1;
   /**
    * Seconds, 0..60 (default 0). After a cut the first `settleS` s of the new
    * stretch do not enter the rolling means ({@link DspBeatRate.avg1s},
-   * {@link DspBeatRate.avgLong}), for rate, beat error and amplitude. The
+   * {@link DspBeatRate.avgLong}) nor its span fit, for rate, beat error and
+   * amplitude. The
    * instant values are not affected. Not persisted.
    */
   settleS?: number;
+  /**
+   * Knock gate: refuse an event whose energy exceeds this multiple of the
+   * median of the last accepted beats'. 0 = off, otherwise 1.2..20 (default
+   * 2.3). Counted in {@link DspBeatRate.knocksRejected}. Not persisted.
+   */
+  knockRatio?: number;
 }
 
 export interface DspBlocksState {
@@ -170,6 +198,7 @@ export interface DspBlocksState {
   agc?: BlockState<AgcParams>;
   firBank?: BlockState<FilterBankParams>;
   spectrum?: BlockState<SpectrumParams>;
+  detectFilter?: BlockState<DetectFilterParams>;
 }
 
 /** Quartz measurement mode (HID_CONTROL_PLANE.md §5.3). */
@@ -199,18 +228,76 @@ export interface QuartzState {
    */
   forkHz: number;
   /**
-   * Motor timestamp method. Default 'threshold'. patchState also accepts
-   * 0 (threshold) / 1 (xcorr).
+   * Motor timestamp method in effect. Default 'xcorr' at 24 kHz or with the
+   * LP8 on (lpfHz > 0), 'threshold' at 48 kHz with lpfHz 0. Writing the
+   * method in effect is a no-op. patchState also accepts 0 (threshold) /
+   * 1 (xcorr).
    */
   tsMethod: QuartzTsMethod;
   /** Motor detection threshold in noise sigmas, 4..20. Default 8. */
   kSigma: number;
+  /** Motor front-end LP8 corner in effect (Hz); 0 = off. 0 or
+   * 4000..0.35·sourceHz; default 15000 at 48 kHz, 0 at 24 kHz. */
+  lpfHz: number;
+  /** Motor front-end notch centre in effect (Hz); 0 = off (default). 0 or
+   * 450..0.45·sourceHz. */
+  notchHz: number;
+  /** Motor notch Q, 5..50. Default 20. */
+  notchQ: number;
+  /** Motor pulse gate: drop pulses below this fraction of the typical
+   * peak; 0 = off, else 0.05..0.9. Default 0.25. */
+  pulseGate: number;
+  /** What a motor measurement does at its gate. Default 'repeat'. */
+  runMode: QuartzRunMode;
+}
+
+/** 'single': freeze at the gate; 'repeat': keep the result as `last` and
+ * start the next measurement; 'continuous': ignore the gate. */
+export type QuartzRunMode = 'single' | 'repeat' | 'continuous';
+
+/** `getQuartz.last`: the last complete motor measurement (repeat). */
+export interface QuartzLastResult {
+  measurementId: number;
+  /** Its length (s). */
+  elapsedS: number;
+  /** Rate with inhibition, calibrated (s/d). */
+  rateSDay: number;
+  /** Rate without inhibition, calibrated (s/d). */
+  rateWithoutSDay: number;
+  rateValid: boolean;
+  inhibition: QuartzInhibitionStatus;
+  /** Inhibition period (s); 0 = none found. */
+  inhibitionPeriodS: number;
+  pulses: number;
+  /** Correction it was frozen with (ppm). */
+  calPpm: number;
+  /** Why it ended (display only). */
+  reason: string;
+}
+
+/** `getQuartz.filter`: the motor front-end filter (quartz pickup filter spec). */
+export interface QuartzMotorFilter {
+  /** Running: true in motor mode while the engine measures, false in every
+   * other mode (mechanical included). */
+  on: boolean;
+  /** High-pass corner (Hz), always 400. */
+  hpHz: number;
+  /** LP8 corner in effect (Hz); 0 = off. */
+  lpfHz: number;
+  /** Notch centre in effect (Hz); 0 = off. */
+  notchHz: number;
+  /** Notch Q. */
+  notchQ: number;
 }
 
 /** Partial update of {@link QuartzState} (patchState). */
-export type QuartzStatePatch = Partial<Omit<QuartzState, 'tsMethod'>> & {
+export type QuartzStatePatch = Partial<
+  Omit<QuartzState, 'tsMethod' | 'runMode'>
+> & {
   /** 'threshold' | 'xcorr', or 0 / 1. */
   tsMethod?: QuartzTsMethod | 0 | 1;
+  /** 'single' | 'repeat' | 'continuous', or 0 / 1 / 2. */
+  runMode?: QuartzRunMode | 0 | 1 | 2;
 };
 
 /** Full DSP snapshot from getState / patchState result. */
@@ -307,6 +394,63 @@ export interface DspBeatTimingWindow {
 }
 
 /**
+ * The long average ({@link DspBeatRate.avgLong}): a {@link DspBeatTimingWindow}
+ * whose rate (and beat error) is one least-squares fit through every accepted
+ * beat of the averaging span, plus what the span says about its own
+ * reliability. Opentimegrapher M2 / M6.
+ */
+export interface DspBeatSpanWindow extends DspBeatTimingWindow {
+  /**
+   * Uncertainty (±) of `rateSDay` in s/d: the standard error of the mean of
+   * the non-overlapping 10 s window rates in the span (sample standard
+   * deviation of those rates / √n). `null` unless the span holds at least two
+   * non-overlapping windows, i.e. `avgS` of about 20 s or more (the span is
+   * `avgS` to `avgS` + 1 s of beats and windows end on the newest complete
+   * second). It measures how well the span's rate represents the watch's
+   * rate over time, not just the fit's scatter, so it is far larger than the
+   * fit's own error on a steady watch and tracks rate wander.
+   */
+  rateUncertaintySDay: number | null;
+  /**
+   * 5th percentile of all 10 s window rates in the span (s/d), by linear
+   * interpolation. Windows end on the newest complete second and step 5 s, so
+   * neighbours overlap. `null` unless the span holds at least two windows
+   * (`avgS` of about 15 s or more).
+   */
+  rateP5SDay: number | null;
+  /** 95th percentile of the 10 s window rates; see `rateP5SDay`. */
+  rateP95SDay: number | null;
+  /**
+   * Beats that entered the span fit behind `rateSDay` (after the outlier test
+   * and, with `timingLandmark` = 1, without the unlock-timed beats before the
+   * handover once the drop-timed beats alone cover 5 s). `0` while
+   * `rateValid` is `false`.
+   */
+  beatsUsed: number;
+  /**
+   * Beats the span could hold at the locked nominal rate: the most beats a
+   * grid of the nominal half-period places between the start of the span's
+   * oldest block and the newest accepted beat, as `round(spanS / halfS) + 1`
+   * (half a beat of slack for the watch's own rate error).
+   * Denominator of the "540 of 600 beats" chip with `beatsUsed`; `beatsUsed`
+   * is not above it when both are nonzero. `0` while `rateValid` is `false`
+   * (unlocked, analysis off, after a cut, no valid span).
+   */
+  beatsExpected: number;
+  /**
+   * Shape windows of the span that gave an amplitude on both sides (drop
+   * landmark; `0` otherwise). Same counter as `amplitudeWindows.used`.
+   */
+  windowsUsed: number;
+  /**
+   * Shape windows of the span that held any beat. Same counter as
+   * `amplitudeWindows.total`; "4 of 15 windows" is `windowsUsed` of
+   * `windowsTotal`.
+   */
+  windowsTotal: number;
+}
+
+/**
  * State of the beat analysis. `listening`: no tick since the stream reset, or
  * the capture rate is unverified. `locking`: ticks seen, but no lock or the
  * current stretch spans less than 5 s. `locked`: locked and the stretch spans
@@ -373,8 +517,10 @@ export interface DspBeatRate {
    * The stretch spans at least 10 s: rate and beat error are final. Between 5
    * and 10 s of stretch they are provisional and may be shown greyed. When it
    * turns true the provisional rate and beat-error samples are dropped from
-   * the rolling means (`avg1s`, `avgLong`), which refill from settled
-   * readings.
+   * the rolling mean `avg1s`, which refills from settled readings. `avgLong`
+   * is a fit through the span and is not restarted; its unlock-timed beats
+   * before the handover to drop times leave it once the drop-timed beats
+   * alone cover 5 s.
    */
   settled: boolean;
   intervalSamples: number;
@@ -407,6 +553,8 @@ export interface DspBeatRate {
    * since the last stream reset.
    */
   dropFallbacks: number;
+  /** Events the knock gate refused since the last stream reset. */
+  knocksRejected: number;
   /** Sample-clock correction applied to all timing (ppm, + = board fast). */
   calPpm: number;
   /** Where calPpm came from. */
@@ -442,7 +590,8 @@ export interface DspBeatRate {
   amplitudeTockDeg: number | null;
   /**
    * Shape windows of the averaging span: `used` gave an amplitude on both
-   * sides (and make up avgLong.amplitudeDeg), `total` held any beat.
+   * sides (and make up avgLong.amplitudeDeg), `total` held any beat. The same
+   * counters are mirrored as `avgLong.windowsUsed` / `windowsTotal`.
    */
   amplitudeWindows: { used: number; total: number };
   /** Configured lift angle λ (degrees). */
@@ -463,10 +612,15 @@ export interface DspBeatRate {
   /** Integration time of {@link avgLong} in seconds (beatRate param avgS). */
   avgS: number;
   /**
-   * Rolling arithmetic mean of instant values over the last {@link avgS}
-   * seconds. (Replaces the fixed 10 s `avg10s` of earlier firmware.)
+   * Long average over the last {@link avgS} seconds. `rateSDay` and the
+   * drop- or unlock-timed beat error come from one fit through the beats of
+   * the span, with `rateUncertaintySDay`, `rateP5SDay`, `rateP95SDay` and
+   * the support figures `beatsUsed`, `beatsExpected`, `windowsUsed` and
+   * `windowsTotal`; amplitude and the beat-error angle keep their rolling
+   * means / shape-window medians. (Replaces the fixed 10 s `avg10s` of
+   * earlier firmware.)
    */
-  avgLong: DspBeatTimingWindow;
+  avgLong: DspBeatSpanWindow;
 }
 
 /** Origin of a sample-clock correction. */
@@ -625,6 +779,11 @@ export interface DspQuartzMotor {
   clippedPulses: number;
   /** Detection / correction bursts logged (fault indication). */
   extraPulses: number;
+  /** Detected pulses the pulse gate dropped as interference. */
+  gatedPulses: number;
+  /** Pulses are timed on their second lobe (chosen per measurement from
+   * the pulse shape). */
+  secondLobe: boolean;
   /** Noise sigma after the 400 Hz high-pass (ADC codes); 0 until calibrated. */
   noiseSigma: number;
   /** Detection threshold, kSigma × noiseSigma (ADC codes). */
@@ -728,6 +887,18 @@ export interface DspQuartz {
   tsMethod: QuartzTsMethod;
   /** Motor detection threshold in effect (noise sigmas). */
   kSigma: number;
+  /** Motor front-end filter: 400 Hz HP4, then LP8 and notch when non-zero. */
+  filter: QuartzMotorFilter;
+  /** Motor pulse gate in effect (0 = off). */
+  pulseGate: number;
+  /** Motor run mode in effect. */
+  runMode: QuartzRunMode;
+  /** Motor measurements completed by 'repeat' since the results were reset
+   * (mode, setting or explicit restart). */
+  completedRuns: number;
+  /** Where `rateSDay` / `rateValid` come from: 'last' (repeat, once a
+   * measurement completed) or 'current'. */
+  headline: 'last' | 'current';
   /** Sample-loss restarts since the mode was selected. */
   sampleLossRestarts: number;
   /**
@@ -753,6 +924,8 @@ export interface DspQuartz {
   lcd: DspQuartzLcd | null;
   /** Tuning-fork detail, or null outside fork mode. */
   fork: DspQuartzFork | null;
+  /** The last complete motor measurement (repeat), else null. */
+  last: QuartzLastResult | null;
 }
 
 /** One motor pulse (getQuartzPulses element, `quartzPulse` notify). */

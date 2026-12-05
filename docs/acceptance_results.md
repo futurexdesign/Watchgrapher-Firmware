@@ -1,6 +1,6 @@
 # Acceptance results
 
-**Status:** Firmware builds on all six RP2350/RP2354 PlatformIO envs (RP2040 `pico*` envs removed); the four CI envs were rebuilt on 2026-11-18 (sizes below). `tests/run_all.sh` passes 15 of 15 rows, including the quartz acceptance vectors. **PCM1808 oscilloscope / USB soak, ADC hardware quality, and the newer features on a real board (standalone mode and run latch, flash store, calibration log, GPS, OLED quartz screens, quartz timing on real watches) are NOT verified** (no board measurement claimed in this environment).
+**Current status (2026-11-25):** `tests/run_all.sh` passes 70/70; the web checkout passes 602/602 tests, typecheck, lint and production build. All seven PlatformIO environments were independently reported successful; the current ST3600 synthetic clip build succeeds at 243,540 B RAM and 1,032,600 B flash. ST3600 drop timing was rechecked on the connected Pico 2 W with PPS active (details below). Remaining physical gates are BLE iPad/soak, HW-02, PCM1808 ADC/USB measurements, and the OLED USB AUDIO visual check. The build table and early checklist below are historical baseline measurements from 2026-11-18.
 
 ## Build
 
@@ -155,3 +155,160 @@ Plan §14; tests §12. Board on `pico2w_synthetic` (radio on core 1, the default
 
 **Pass (user-confirmed).** The OLED is correctly oriented with the current
 `DISPLAY_ROTATION` setting of `3`.
+
+### Timing engine U2 and drop-mode CPU, 2026-11-24
+
+Pico 2 W, `pico2w_synthetic` clip builds (BLE on core 1), working tree
+based on `87cef78`. Builds used the clip-header parser fix. The second
+series also used the packed Cortex-M33 correlation and running-sum changes
+in `tick_shape.cpp`. Standalone settings were 52° lift and 20 s averaging.
+
+**U2 passes over HID.** On NH35 in USB microphone mode the board locked at
+21,600 bph with `analysis: "off"` and invalid rate, beat error and amplitude.
+Worst DSP block was 519 µs and worst loop 1,978 µs. In standalone unlock mode
+these were 1,649 µs and 2,668 µs. The OLED USB AUDIO message was not checked
+visually in this run.
+
+| Clip | Drop DSP max, baseline → packed (µs) | Loop max, baseline → packed (µs) | Rate, baseline → packed (s/d) | Designed rate (s/d) |
+|---|---:|---:|---:|---:|
+| NH35 | 5,724 → 5,816 | 5,986 → 5,937 | +3.986 → +3.994 | +4.05 |
+| Starbucks | 7,817 → 5,821 | 7,925 → 7,315 | +4.439 → +4.439 | +4.50 |
+| ST3600 | 7,258 → 5,666 | 8,077 → 5,786 | +11.452 → +12.096 | +12.05 |
+
+All sampled readings in the table were locked, settled, and valid. Packed
+correlation passed all 51 sanitized host tests and preserved the 30 host
+fixture results. **The board still exceeds the 5,000 µs DSP budget** on
+all three clips. The 8,000 µs loop budget passed on the second series.
+PPS calibration was active on the board and some captures recorded a clock
+cut. For the three packed-correlation runs, replaying the host clips with a
+representative PPS step at 16.2 seconds and sampling at 48, 50, 52, 54, and
+56 seconds gave maximum board/host deltas of 0.026 s/d, 0.030 ms beat
+error, and 0.321° amplitude.
+
+Raw evidence is in `/tmp/tg-board-nh35-usb.json`, the baseline
+`/tmp/tg-board-{nh35,r3235_starbucks_28800,st3600_21600}.jsonl` files,
+and `/tmp/tg-board-optimized-*.jsonl`.
+
+A temporary stage-profile NH35 build attributed 4,179 µs of its worst
+6,116 µs DSP block to two template matches. No other stage exceeded 394 µs
+in that block. The profile snapshot is in
+`/tmp/tg-board-stage-nh35_21600.jsonl`.
+
+The follow-up matcher revision uses exact 32-bit division steps for the
+bounded normalization arithmetic and keeps the hot matcher in SRAM. It
+passed all 51 sanitized host tests, retained all 30 fixture readings and
+4,780 beat records, and passed 11,000 randomized match checks plus
+2,925,790 signed quotient checks under sanitizers. On board, the three
+stress clips then met both CPU limits:
+
+| Clip | Rate (s/d) | DSP max (µs) | Loop max (µs) |
+|---|---:|---:|---:|
+| NH35 | +3.993 | 4,062 | 4,167 |
+| Starbucks | +4.439 | 4,189 | 6,405 |
+| ST3600 | +12.096 | 4,069 | 4,184 |
+
+All five stationary samples per clip were locked, settled and valid. The
+ST3600 reading returned to within 0.05 s/d of the designed +12.05 s/d.
+The previous clock-cut phase error did not recur in this isolated run.
+
+The full 10-clip unlock/drop matrix then completed on the board. All nine
+stationary clips had five locked, settled, valid samples in each mode; the
+largest stationary drop-mode DSP block was 4,142 µs and the largest loop was
+4,426 µs. The switch capture peaked at 4,154 µs DSP and 5,105 µs loop. The
+ST3600 was the only rate outlier: unlock measured +12.019 s/d, while drop
+measured +15.155 s/d, with 0.985 ms beat error and 317.543° amplitude. The
+drop capture had zero clock cuts and PPS calibration around −0.57 ppm. Raw
+matrix files are `/tmp/tg-board-full-<clip>.jsonl`.
+
+### ST3600 delayed-activation investigation, 2026-11-24
+
+The outlier reproduced in the host DSP harness without a PPS step or clock
+cut. Enabling drop timing at 56.4 s on the running ST3600 loop gave +15.225
+s/d, 0.985 ms beat error and 317.5° amplitude. The phase-dependent error
+came from the envelope anchor search selecting a trailing pulse lobe after
+Stage A had already identified a distinct drop pulse.
+
+The candidate fix keeps the existing ring-availability check and uses
+Stage A's drop seed to center the template search only when its pulse is more
+than 5 ms after unlock. It leaves the existing envelope search in place for
+closer pulses. Two host regressions activate drop timing at 56.1 and 56.4 s,
+matching the board's delayed activation. Across their five settled samples,
+rates were +12.047 to +12.055 s/d, beat error 0.263 to 0.353 ms, and amplitude
+335.4 to 336.1°. Each sample remained locked, valid, and cut-free.
+
+The complete host suite passes **53/53** with the new regressions. The
+updated firmware builds for `pico2w_st3600_21600` at 234,896 B RAM and
+1,025,352 B flash. Board confirmation of the fix is pending: the firmware
+flashed successfully, but the HID bench client could not reopen the device
+after USB re-enumeration. The board's previous state was USB microphone mode,
+stopped; the current run state could not be read back.
+
+`compare.py` was also run on all 30 synthetic and recorded fixtures. The
+direct-seed change corrected ST3600 and left the other fixture metrics within
+their existing tolerances except Waltham beat error: 0.4089 ms versus 0.4338
+ms before the change (a 0.0249 ms shift, just beyond the ±0.02 ms parity
+limit). Waltham rate shifted by +0.013 s/d and amplitude by +0.47°.
+
+The delayed-activation fix was then exercised on the board. The patched
+ST3600 image was readable once over HID and reported `SYNTHETIC:st3600_21600`,
+but the end-to-end validator could not reopen the HID interface after that
+client closed. No browser or other application was connected, and macOS still
+enumerated the board. The subsequent PlatformIO port check found a stale
+serial monitor session (session
+`5ed71d29-413e-49a6-8e5d-b25d1b3da6a1`, PID 23612); closing it removed the OS
+process, but PlatformIO continued to report the closed session as the port
+owner. After approval, a scoped PlatformIO server reset cleared its state and
+the ST3600 image reflashed successfully. HID still failed to open immediately
+after that re-enumeration, so the validator did not change settings or measure
+the board. A BLE fallback could not be used because the host's CoreBluetooth
+backend reported `NO_BLUETOOTH`. Current board mode/run state could not be read
+back after the reflash. Board confirmation of the ST3600 fix and new default
+remains pending; the default-hybrid firmware build and full host suite pass
+(54/54).
+
+After a user-initiated hard reboot, USB re-enumerated as
+`/dev/cu.usbmodem1101` (same serial number `637B720D81ABCEA1`, new USB
+location). The validator was retried against the now-enumerated board and
+again failed at `hidapi.open_path()` after its bounded retry window. Thus the
+port drift was resolved, but the HID-open failure persisted; no timing
+settings were changed and no ST3600 board readings were captured.
+
+### ST3600 board confirmation and HID access diagnosis, 2026-11-24
+
+The same no-flash validator then ran with host hardware access and completed.
+This isolates the earlier `hidapi.open_path()` failures to the default sandbox
+access boundary: the validator and firmware were unchanged. The host's
+`hidtest` also could not open the interface when run sandboxed. The current
+firmware diff does not change the HID report descriptor or endpoint setup; the
+flashed ST3600 image's 36-byte report descriptor exactly matches macOS
+IORegistry. Its BLE startup wait is bounded at 3 s and does not fit the
+observed 40 s open failures.
+
+The uploaded candidate predates the hybrid-default change, so the validator
+explicitly selected drop timing. With lift 52°, `avgS` 20 s, and PPS active
+(`calSource: pps`, calibration about −0.53 ppm), all five samples were locked,
+settled, valid and cut-free. Median rate was +12.002 s/d against the +12.05
+designed loop rate (−0.048 s/d); beat error was 0.302 ms; amplitude was
+336.065° versus ChronoPulse onset 327° (9.065° high); jitter was 43.677 µs.
+Worst DSP block was 3,913 µs (5,000 µs budget) and worst loop 4,192 µs
+(8,000 µs budget). The ST3600 delayed-activation fix is confirmed on hardware.
+The validator restored USB microphone mode with the run latch stopped. Raw
+data: `/tmp/tg-st3600-board-confirm.jsonl`.
+
+### ST3600 recheck on current timing code, 2026-11-25
+
+Built and flashed the current `pico2w_synthetic` firmware with the
+`st3600_21600` clip. With PPS active and `timingLandmark` explicitly set to
+drop, all five samples were locked, settled and valid; every sample reported
+`calSource: pps`. Median rate was +11.905 s/d against +12.05 designed
+(−0.145 s/d); beat error was 0.306 ms; amplitude was 336.062°; jitter was
+43.677 µs. DSP max was 4,286 µs (5,000 µs budget), loop max 4,421 µs
+(8,000 µs budget), with zero underruns and short writes. The validator restored
+USB microphone mode and stopped the run latch. Raw data:
+`/tmp/tg-st3600-current-board-confirm.jsonl`.
+
+The firmware host suite passed 70/70. The web suite passed 602/602 after
+adding capability-aware pipeline contract coverage for the optional
+`detectFilter` branch. Web typecheck, lint and production build also passed.
+This board run explicitly selected drop timing; a no-override hybrid-default
+measurement and the larger recorded-clip matrix remain open.

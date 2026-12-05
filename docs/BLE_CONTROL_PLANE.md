@@ -1,6 +1,6 @@
 # BLE control plane (Pico 2 W)
 
-**Status:** In progress. Specified here; firmware (`TG_BLE=1` builds, Pico 2 W only) and the web client are being implemented under [`plans/BLE_TRANSPORT_PLAN.md`](plans/BLE_TRANSPORT_PLAN.md). Where this document and the code differ, the code (`src/ble_control.cpp`, `src/control/`) wins once it exists; please report the difference.
+**Status:** Implemented in firmware (`TG_BLE=1` builds, Pico 2 W only) and the web client under [`plans/BLE_TRANSPORT_PLAN.md`](plans/BLE_TRANSPORT_PLAN.md), and hardware-verified on macOS; iPad/Bluefy checks and the 1 h soak remain open (see [`acceptance_results.md`](acceptance_results.md)). Where this document and the code differ, the code (`src/ble_control.cpp`, `src/control/`) wins; please report the difference.
 
 **Goal:** A second control transport next to USB HID (WebHID). The web app and any other host can drive the stand from iPad/iPhone (Bluefy), desktop Chrome/Edge and Android Chrome over Web Bluetooth. Audio stays on UAC2 over USB; BLE carries control JSON only.
 

@@ -17,7 +17,9 @@
  *   - analysis switch ({@link set_analysis}): off in USB microphone mode, where
  *     the host does the timing; nothing is measured and the snapshot says so;
  *   - gating: nothing is measured until the capture rate is verified AND is
- *     {@link quartz::engine::kRateHz}; the snapshot says why it waits;
+ *     one of {@link quartz::engine::kRate48kHz} (validated) or
+ *     {@link quartz::engine::kRate24kHz} (reduced motor precision; see
+ *     {@link quartz::engine::supported_rate}); the snapshot says why it waits;
  *   - resets: stream reset, source-rate change, timebase-verified change,
  *     mode change, a parameter change that affects the active mode, an
  *     explicit {@link quartz::engine::restart}, captured sample loss, and a
@@ -53,12 +55,102 @@
 namespace quartz::engine {
 
 /**
- * Only capture rate the engine measures at (Hz). The library supports up to
- * 96 kHz, but every acceptance vector of the handoff (§9) except the crystal
- * one is 48 kHz, and the board is strapped for 48 kHz, so that is the rate
- * the motor geometry, LCD lags and fork folds are validated at.
+ * Primary capture rate (Hz): the PCM1808 at 256 fs. The library supports up
+ * to 96 kHz, but every acceptance vector of the handoff (§9) except the
+ * crystal one is 48 kHz, so that is the rate the motor geometry, LCD lags and
+ * fork folds are validated at.
  */
-inline constexpr uint32_t kRateHz = 48000u;
+inline constexpr uint32_t kRate48kHz = 48000u;
+
+/**
+ * Secondary capture rate (Hz): a PCM1808 strapped for 512 fs. (The current
+ * board is strapped 256 fs and runs at 48 kHz; it measured 24 kHz only while
+ * the I2S PIO dropped every other frame, fixed 2026-12-03.) Validated on the §9 vectors resampled to 24 kHz
+ * (scripts/decimate_vectors.py, tests/build_quartz_tests.sh): LCD and fork
+ * are unchanged; motor rates stay within the §9 tolerances with the xcorr
+ * timestamp (the default here, {@link default_ts_method}), but per-pulse
+ * jitter is about 2-3x higher than at 48 kHz.
+ */
+inline constexpr uint32_t kRate24kHz = 24000u;
+
+/** @return Whether the engine measures at {@code hz}. */
+[[nodiscard]] constexpr bool supported_rate(uint32_t hz) noexcept {
+  return hz == kRate48kHz || hz == kRate24kHz;
+}
+
+/**
+ * Motor front-end low-pass (LP8) corner used while the user has not set
+ * {@code lpfHz} (Hz): 15 kHz at 48 kHz, where a 26.5 kHz interferer folds to
+ * 21.5 kHz (-97 dB there); off (0) at 24 kHz, where the PCM1808 decimation
+ * filter is the anti-alias filter and a digital low-pass only adds jitter
+ * (quartz pickup filter spec).
+ *
+ * @param hz Capture rate.
+ */
+[[nodiscard]] constexpr float default_lpf_hz(uint32_t hz) noexcept {
+  return hz == kRate48kHz ? 15000.f : 0.f;
+}
+
+/** Lowest LP8 corner accepted (Hz); 0 turns it off. */
+inline constexpr float kLpfMinHz = 4000.f;
+/** Highest LP8 corner accepted, as a fraction of the rate (16.8 kHz at
+ * 48 kHz). */
+inline constexpr float kLpfMaxFraction = 0.35f;
+/** Lowest notch centre accepted (Hz); 0 turns it off. */
+inline constexpr float kNotchMinHz = 450.f;
+/** Highest notch centre accepted, as a fraction of the rate. */
+inline constexpr float kNotchMaxFraction = 0.45f;
+/** Motor pulse gate default and range (fraction of the typical peak; 0 =
+ * off). 0.25 drops the bench's 2.5 Hz spikes (peaks at 1/10..1/20 of the
+ * drive pulses) and keeps every §9 vector, whose pulses vary by less than 2x
+ * (duty sweep) or come from one EMF. */
+inline constexpr float kDefaultPulseGate = 0.25f;
+inline constexpr float kPulseGateMin = 0.05f;
+inline constexpr float kPulseGateMax = 0.9f;
+
+/** Notch Q range and default. */
+inline constexpr float kNotchQMin = 5.f;
+inline constexpr float kNotchQMax = 50.f;
+inline constexpr float kDefaultNotchQ = 20.f;
+
+/**
+ * @param v LP8 corner (Hz).
+ * @param hz Capture rate (0 = unknown: the 48 kHz limit applies).
+ * @return Whether {@code v} is accepted at {@code hz}: 0, or
+ *         {@link kLpfMinHz} .. {@link kLpfMaxFraction}·hz.
+ */
+[[nodiscard]] constexpr bool lpf_in_range(float v, uint32_t hz) noexcept {
+  const float fs = static_cast<float>(hz != 0u ? hz : kRate48kHz);
+  return v == 0.f || (v >= kLpfMinHz && v <= kLpfMaxFraction * fs);
+}
+
+/**
+ * @param v Notch centre (Hz).
+ * @param hz Capture rate (0 = unknown: the 48 kHz limit applies).
+ * @return Whether {@code v} is accepted at {@code hz}: 0, or
+ *         {@link kNotchMinHz} .. {@link kNotchMaxFraction}·hz.
+ */
+[[nodiscard]] constexpr bool notch_in_range(float v, uint32_t hz) noexcept {
+  const float fs = static_cast<float>(hz != 0u ? hz : kRate48kHz);
+  return v == 0.f || (v >= kNotchMinHz && v <= kNotchMaxFraction * fs);
+}
+
+/**
+ * Timestamp method used while the user has not chosen one ({@code tsMethod}
+ * never set): xcorr whenever the threshold edge is degraded, i.e. at 24 kHz
+ * (half the samples on the edge) or behind the LP8 low-pass (a slower edge);
+ * there the threshold method fails §9 (20 µV jitter 4.4 µs vs 4.0, duty
+ * sweep 0.71 vs 0.6 with LP8 at 48 kHz) while xcorr passes. Threshold (the
+ * reference default) only at 48 kHz with LP8 off.
+ *
+ * @param hz Capture rate.
+ * @param lpf_hz LP8 corner in effect (0 = off).
+ */
+[[nodiscard]] constexpr dsp_quartz_ts_method_t
+default_ts_method(uint32_t hz, float lpf_hz) noexcept {
+  return (hz == kRate24kHz || lpf_hz > 0.f) ? DSP_QUARTZ_TS_XCORR
+                                            : DSP_QUARTZ_TS_THRESHOLD;
+}
 
 /** Motor gate value meaning "until two inhibition events" (handoff §4). */
 inline constexpr float kGateUntilEvents = 0.f;
@@ -102,6 +194,24 @@ inline constexpr float kKSigmaMax = 20.f;
  * (tests/test_quartz_engine.cpp checks 20 µV is flagged and 100 µV is not).
  */
 inline constexpr float kWeakSnr = 16.f;
+
+/**
+ * {@link kWeakSnr} at 24 kHz. Half the bandwidth lowers sigma (about 7 920
+ * codes instead of 9 900 on the vectors) more than the peak sample, so the
+ * same EMF reads 10-17 % higher: median {@code peak / sigma} 12.5 at 20 µV,
+ * 16.7 at 30 µV, 27.8 at 50 µV and 60.1 at 100 µV on the resampled vectors.
+ * The 2 µs per-pulse jitter of handoff §8 is crossed at a higher EMF than at
+ * 48 kHz: with xcorr (the 24 kHz default) 30 µV gives 2.34 µs rms
+ * (ind_inhibition_60s) and 50 µV 1.83 µs, so about 35 µV, i.e. SNR 19.5
+ * (tests/test_quartz_engine.cpp on the 24 kHz set: 20 µV is flagged, 50 and
+ * 100 µV are not).
+ */
+inline constexpr float kWeakSnr24k = 19.5f;
+
+/** @return The weak-signal SNR limit at capture rate {@code hz}. */
+[[nodiscard]] constexpr float weak_snr(uint32_t hz) noexcept {
+  return hz == kRate24kHz ? kWeakSnr24k : kWeakSnr;
+}
 
 /**
  * Longest inhibition period the user is expected to have (s): the motor fit's
@@ -267,9 +377,25 @@ void process(const int32_t *left, const int32_t *right, std::size_t n,
  *    {@link quartz::kForkFrequencies} within 0.01 Hz (341.33 selects the
  *    exact 1024/3 Hz);
  *  - {@code tsMethod} / {@code ts_method}: 0 = threshold, 1 = xcorr
- *    ({@code dsp_quartz_ts_method_t});
+ *    ({@code dsp_quartz_ts_method_t}). Until it is set to a method other
+ *    than the one in effect, the method follows the rate
+ *    ({@link default_ts_method}); writing the method in effect is a no-op;
  *  - {@code kSigma} / {@code k_sigma}: [{@link kKSigmaMin},
- *    {@link kKSigmaMax}].
+ *    {@link kKSigmaMax}];
+ *  - {@code lpfHz} / {@code lpf_hz}: motor LP8 corner, 0 (off) or
+ *    {@link lpf_in_range} at the current rate. Like {@code tsMethod} it
+ *    follows the rate ({@link default_lpf_hz}) until set to a value other
+ *    than the one in effect; an override out of range after a rate change
+ *    falls back to the default;
+ *  - {@code notchHz} / {@code notch_hz}: motor notch centre, 0 (off) or
+ *    {@link notch_in_range};
+ *  - {@code notchQ} / {@code notch_q}: [{@link kNotchQMin},
+ *    {@link kNotchQMax}];
+ *  - {@code pulseGate} / {@code pulse_gate}: 0 (off) or [{@link
+ *    kPulseGateMin}, {@link kPulseGateMax}] (motor pulse gate);
+ *  - {@code runMode} / {@code run_mode}: 0 = single, 1 = repeat,
+ *    2 = continuous ({@code dsp_quartz_run_mode_t}). Changing it restarts a
+ *    motor measurement and clears the last result.
  *
  * A change to a parameter the active mode uses restarts its measurement; a
  * parameter of another mode is only stored.
@@ -354,6 +480,27 @@ ts_method_from_name(const char *name) noexcept;
 /** @param r Result. @return Its stable camelCase name, or "unknown". */
 [[nodiscard]] const char *
 param_result_name(dsp_quartz_param_result_t r) noexcept;
+
+/** @param m Run mode. @return "single" / "repeat" / "continuous", or
+ *  "unknown". */
+[[nodiscard]] const char *run_mode_name(dsp_quartz_run_mode_t m) noexcept;
+
+/**
+ * Case-insensitive lookup of a run-mode name.
+ *
+ * @param name Name; {@code nullptr} gives {@code DSP_QUARTZ_RUN_COUNT}.
+ * @return The run mode, or {@code DSP_QUARTZ_RUN_COUNT} if unknown.
+ */
+[[nodiscard]] dsp_quartz_run_mode_t
+run_mode_from_name(const char *name) noexcept;
+
+/** Motor lobe selection: decided per measurement from the pulses
+ * (MotorTiming::LobeSelect::kAuto), so a multi-lobe drive pulse is timed on
+ * the same, strongest feature every time. */
+inline constexpr bool kAutoLobe = true;
+
+/** Default motor run mode: free-running, one result per gate. */
+inline constexpr dsp_quartz_run_mode_t kDefaultRunMode = DSP_QUARTZ_RUN_REPEAT;
 
 /** @param s Status. @return The library's label, or "unknown". */
 [[nodiscard]] const char *lcd_status_name(dsp_quartz_lcd_status_t s) noexcept;

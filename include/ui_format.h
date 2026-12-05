@@ -295,7 +295,7 @@ static constexpr size_t kUiStatusMaxChars = 21;
  * | not capturing, USB mic mode (no frozen) | "no stream"         |
  * | not capturing, standalone (no frozen)   | "stopped"           |
  * | capture rate not verified               | "clock check"       |
- * | verified rate is not 48 kHz             | "unsupported rate"  |
+ * | verified rate is not 48 or 24 kHz       | "unsupported rate"  |
  * | running, no rate yet                    | "acquiring..."      |
  * | motor: no jump, long gate               | "no inhibition"     |
  * | motor: no jump, short gate              | "may incl. inhib."  |

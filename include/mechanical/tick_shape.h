@@ -14,9 +14,11 @@
  *
  *   - Front end, per source sample ({@link tick_shape_push}): 4th-order
  *     Butterworth high-pass at 1.5 kHz (two biquads), rectify, 0.2 ms boxcar,
- *     decimate to at most 24.5 kHz into an {@code int16} ring. It runs only
- *     while enabled ({@link tick_shape_set_enabled}), so the default
- *     {@code timingLandmark = unlock} costs nothing.
+ *     decimate to at most 24.5 kHz into an {@code int16} ring. It runs while
+ *     stage B is enabled ({@link tick_shape_set_enabled}) or stage A reads the
+ *     envelope ({@link tick_shape_set_front_end}); the same filter output at
+ *     the full source rate is handed to stage A, so the detector's threshold
+ *     and the template ring see one envelope (item 6).
  *   - Per event ({@link tick_shape_measure}): locate the drop in the ring,
  *     learn one template per beat side (mean of the first
  *     {@link TICK_SHAPE_LEARN_BEATS} accepted beats, then an exponential
@@ -162,12 +164,28 @@ void tick_shape_forget_templates();
  */
 void tick_shape_set_enabled(bool on);
 
-/** @return {@code true} while the front end runs ({@link tick_shape_push}). */
+/** @return {@code true} while stage B is enabled ({@code timingLandmark} drop). */
 [[nodiscard]] bool tick_shape_enabled();
 
 /**
+ * Keeps the front end running for stage A ({@code detectSource} = envelope)
+ * even when stage B is off. Turning it on from a stopped front end starts it
+ * from an empty ring; turning it off stops it unless stage B is enabled.
+ *
+ * @param on {@code true} while the detector reads the envelope.
+ */
+void tick_shape_set_front_end(bool on);
+
+/**
+ * @return {@code true} when {@link tick_shape_push} filters: stage B is
+ *         enabled or stage A wants the envelope, and the source rate is
+ *         configured (6 kHz or more).
+ */
+[[nodiscard]] bool tick_shape_front_end_running();
+
+/**
  * Feeds one block of source samples to the front end. Does nothing when
- * disabled or unconfigured. A block that does not follow the previous one
+ * the front end is not running. A block that does not follow the previous one
  * ({@code base} jumps) restarts the front end. Per sample: 10 multiply-adds
  * for the two biquads, an absolute value, a running-sum update and, once per
  * decimation step, a conversion and a store.
@@ -175,8 +193,15 @@ void tick_shape_set_enabled(bool on);
  * @param x Float full-scale samples (read-only).
  * @param n Sample count.
  * @param base Absolute source index of {@code x[0]}.
+ * @param env_out When not {@code nullptr}, receives {@code n} envelope values
+ *        at the source rate: the mean of the rectified high-passed signal over
+ *        the last 0.2 ms (the boxcar window ending at the sample), in float
+ *        full-scale units, never negative.
+ * @return {@code true} when the block was filtered (and {@code env_out}
+ *         filled); {@code false} when the front end is not running.
  */
-void tick_shape_push(const float *x, uint32_t n, uint64_t base);
+bool tick_shape_push(const float *x, uint32_t n, uint64_t base,
+                     float *env_out = nullptr);
 
 /**
  * Times one closed event. Call it from the event callback, while the ring

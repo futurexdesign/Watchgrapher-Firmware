@@ -97,8 +97,17 @@ static_assert(fork_index(kDefaultForkHz).has_value(),
 struct Params {
   float gate_s = kGateUntilEvents;                  /**< Motor gate. */
   std::size_t fork = *fork_index(kDefaultForkHz);   /**< Fork index. */
-  TimestampMethod ts = TimestampMethod::kThreshold; /**< Edge method. */
+  /** Edge method the user chose; empty = {@link default_ts_method} of the
+   * capture rate. */
+  std::optional<TimestampMethod> ts;
   float k_sigma = kDefaultDetector.k_sigma;         /**< Threshold. */
+  /** LP8 corner the user chose (Hz, 0 = off); empty = {@link default_lpf_hz}
+   * of the capture rate. */
+  std::optional<float> lpf_hz;
+  float notch_hz = 0.f;           /**< Notch centre (Hz); 0 = off. */
+  float notch_q = kDefaultNotchQ; /**< Notch Q. */
+  float pulse_gate = kDefaultPulseGate; /**< Motor pulse gate; 0 = off. */
+  dsp_quartz_run_mode_t run_mode = kDefaultRunMode; /**< At the gate. */
 };
 
 /** Bookkeeping of one measurement; cleared by every reset trigger. */
@@ -134,11 +143,25 @@ bool g_analysis = true;
  * client never sees an old value reused (see dsp_quartz_t). */
 uint32_t g_measurement_id = 0u;
 
+/** The last complete motor measurement (repeat run mode). */
+dsp_quartz_last_t g_last{};
+/** Measurements completed by repeat since the results were reset. */
+uint32_t g_completed_runs = 0u;
+
 /** Disarms and clears the bookkeeping, and starts a new measurement id; the
- * next block arms the pipeline afresh. Every reset trigger comes here. */
-void restart_measurement() noexcept {
+ * next block arms the pipeline afresh. Every reset trigger comes here.
+ *
+ * @param keep_last Keep the last complete result (the repeat cycle's own
+ *        restart, and sample loss); every other trigger (mode, settings,
+ *        stream, rate, explicit restart) clears it. */
+void restart_measurement(bool keep_last = false) noexcept {
   g_measurement_id++;
   g_meas = Measurement{};
+  if (!keep_last) {
+    g_last = dsp_quartz_last_t{};
+    g_last.reason = "";
+    g_completed_runs = 0u;
+  }
 }
 
 /** @return The correction in effect now (none if no source is injected). */
@@ -163,6 +186,39 @@ float calibrate(double uncal, const Calibration &cal) noexcept {
       apply_timebase_ppm(uncal, static_cast<double>(cal.ppm)));
 }
 
+/** @return The LP8 corner in use (Hz, 0 = off): the user's while it is in
+ * range at the current rate, else the rate's default. */
+float effective_lpf() noexcept {
+  if (g_params.lpf_hz && lpf_in_range(*g_params.lpf_hz, g_source_hz)) {
+    return *g_params.lpf_hz;
+  }
+  return default_lpf_hz(g_source_hz);
+}
+
+/** @return The notch centre in use (Hz, 0 = off): off when the setting is
+ * out of range at the current rate. */
+float effective_notch() noexcept {
+  return notch_in_range(g_params.notch_hz, g_source_hz) ? g_params.notch_hz
+                                                        : 0.f;
+}
+
+/** @return The timestamp method in use: the user's, else the default for
+ * the rate and the low-pass in effect. */
+TimestampMethod effective_ts() noexcept {
+  if (g_params.ts) {
+    return *g_params.ts;
+  }
+  return default_ts_method(g_source_hz, effective_lpf()) == DSP_QUARTZ_TS_XCORR
+             ? TimestampMethod::kXcorr
+             : TimestampMethod::kThreshold;
+}
+
+/** @return {@code m} as the control-plane enum. */
+dsp_quartz_ts_method_t ts_enum(TimestampMethod m) noexcept {
+  return m == TimestampMethod::kXcorr ? DSP_QUARTZ_TS_XCORR
+                                      : DSP_QUARTZ_TS_THRESHOLD;
+}
+
 /**
  * The gating state, which wins over any measurement state.
  *
@@ -178,8 +234,8 @@ std::optional<dsp_quartz_state_t> gated(const char **reason) noexcept {
     *reason = "capture rate not verified";
     return DSP_QUARTZ_STATE_WAIT_TIMEBASE;
   }
-  if (g_source_hz != kRateHz) {
-    *reason = "quartz timing needs a 48 kHz capture rate";
+  if (!supported_rate(g_source_hz)) {
+    *reason = "quartz timing needs a 48 or 24 kHz capture rate";
     return DSP_QUARTZ_STATE_UNSUPPORTED_RATE;
   }
   return std::nullopt;
@@ -188,7 +244,14 @@ std::optional<dsp_quartz_state_t> gated(const char **reason) noexcept {
 /** @return Motor pipeline parameters from the user parameters. */
 MotorTiming::Config motor_config() noexcept {
   MotorTiming::Config cfg{};
-  cfg.method = g_params.ts;
+  cfg.method = effective_ts();
+  cfg.filter.highpass_hz = kMotorHighpassHz;
+  cfg.filter.lowpass_hz = static_cast<double>(effective_lpf());
+  cfg.filter.notch_hz = static_cast<double>(effective_notch());
+  cfg.filter.notch_q = static_cast<double>(g_params.notch_q);
+  cfg.gate_ratio = g_params.pulse_gate;
+  cfg.lobe = kAutoLobe ? MotorTiming::LobeSelect::kAuto
+                       : MotorTiming::LobeSelect::kReference;
   cfg.detector.k_sigma = g_params.k_sigma;
   // Set explicitly (not left to the library default) so the values the
   // control plane reports are, by construction, the ones in use.
@@ -243,6 +306,37 @@ void freeze(const char *why) noexcept {
   g_meas.frozen = current_calibration();
 }
 
+/**
+ * The motor gate was reached: freeze, and in repeat run mode keep the
+ * frozen result as the last one and start the next measurement.
+ *
+ * @param why Why the measurement ended.
+ */
+void finish_motor_run(const char *why) noexcept {
+  freeze(why);
+  if (g_params.run_mode != DSP_QUARTZ_RUN_REPEAT) {
+    return;
+  }
+  dsp_quartz_t q{};
+  get(&q); // the frozen snapshot (state done)
+  dsp_quartz_last_t l{};
+  l.valid = true;
+  l.measurement_id = q.measurement_id;
+  l.elapsed_s = q.elapsed_s;
+  l.rate_s_day = q.motor.rate_with_s_day;
+  l.rate_without_s_day = q.motor.rate_without_s_day;
+  l.rate_valid = q.motor.valid;
+  l.inhibition = q.motor.inhibition;
+  l.inhibition_period_s =
+      q.motor.inhibition_period_valid ? q.motor.inhibition_period_s : 0.f;
+  l.pulses = q.motor.pulses;
+  l.cal_ppm = q.cal_ppm;
+  l.reason = why;
+  g_last = l;
+  g_completed_runs++;
+  restart_measurement(true);
+}
+
 /** Records the peak SNR of pulses detected since the last call. */
 void record_snr(const MotorTiming &m) noexcept {
   const uint32_t total = m.pulse_count();
@@ -261,7 +355,9 @@ void record_snr(const MotorTiming &m) noexcept {
  */
 void feed_motor(MotorTiming &m, const int32_t *left, std::size_t n) noexcept {
   const auto fs = static_cast<double>(g_source_hz);
-  const bool timed_gate = g_params.gate_s > kGateUntilEvents;
+  // Continuous run mode ignores the gate entirely: nothing ever freezes.
+  const bool continuous = g_params.run_mode == DSP_QUARTZ_RUN_CONTINUOUS;
+  const bool timed_gate = !continuous && g_params.gate_s > kGateUntilEvents;
   const auto gate_samples =
       timed_gate ? static_cast<uint64_t>(
                        std::llround(static_cast<double>(g_params.gate_s) * fs))
@@ -279,6 +375,12 @@ void feed_motor(MotorTiming &m, const int32_t *left, std::size_t n) noexcept {
     m.process(left, use);
     g_meas.samples += use;
     record_snr(m);
+  }
+  if (m.take_relock()) {
+    // The step grid was lost (watch swapped or moved): start over, keeping
+    // the last complete result on screen, as after sample loss.
+    restart_measurement(true);
+    return;
   }
 
   // Solve schedule: on every new pulse, once per second of signal (group
@@ -308,10 +410,11 @@ void feed_motor(MotorTiming &m, const int32_t *left, std::size_t n) noexcept {
     return;
   }
   if (gate_hit) {
-    freeze(g_meas.motor_rate ? "gate reached" : "gate reached before 3 pulses");
-  } else if (!timed_gate && g_meas.motor_rate &&
+    finish_motor_run(g_meas.motor_rate ? "gate reached"
+                                       : "gate reached before 3 pulses");
+  } else if (!continuous && !timed_gate && g_meas.motor_rate &&
              g_meas.motor_rate->status == InhibitionStatus::kCorrected) {
-    freeze("two inhibition events seen");
+    finish_motor_run("two inhibition events seen");
   }
 }
 
@@ -414,8 +517,10 @@ bool fill_motor(const MotorTiming &m, const Calibration &cal,
   o.threshold = m.detector().threshold();
   o.clipped = m.clipped();
   o.peak_snr = median_snr();
-  o.hint_weak_signal = g_meas.snr_pulses > 0u && o.peak_snr < kWeakSnr;
+  o.hint_weak_signal = g_meas.snr_pulses > 0u && o.peak_snr < weak_snr(g_source_hz);
   o.hint_clipped = o.clipped;
+  o.gated_pulses = m.gated_pulses();
+  o.second_lobe = m.second_lobe();
   o.rebuilding = m.fit().rebuilding();
   const auto &r = g_meas.motor_rate;
   if (!r) {
@@ -551,6 +656,10 @@ constexpr std::array<const char *, DSP_QUARTZ_STATE_COUNT> kStateNames = {
 
 /** Stable timestamp-method names, indexed by {@code dsp_quartz_ts_method_t}.
  */
+/** Stable run-mode names, indexed by {@code dsp_quartz_run_mode_t}. */
+constexpr std::array<const char *, DSP_QUARTZ_RUN_COUNT> kRunNames = {
+    "single", "repeat", "continuous"};
+
 constexpr std::array<const char *, DSP_QUARTZ_TS_COUNT> kTsNames = {"threshold",
                                                                     "xcorr"};
 
@@ -607,7 +716,7 @@ void notify_sample_loss() noexcept {
     return;
   }
   g_sample_loss_restarts++;
-  restart_measurement();
+  restart_measurement(true); // the last complete result is still valid
 }
 
 void process(const int32_t *left, const int32_t *right, std::size_t n,
@@ -707,9 +816,78 @@ dsp_quartz_param_result_t set_param_ex(const char *param,
     } else {
       return DSP_QUARTZ_PARAM_OUT_OF_RANGE; // also NaN / inf
     }
-    if (ts != g_params.ts) {
+    // Writing the method already in effect is a no-op (echoing getState back
+    // must not pin the rate's default); a different one is the user's choice
+    // from now on, at every rate.
+    if (ts != effective_ts()) {
       g_params.ts = ts;
       if (g_mode == DSP_QUARTZ_MODE_MOTOR) {
+        restart_measurement();
+      }
+    }
+    return DSP_QUARTZ_PARAM_OK;
+  }
+  if (name_is(param, "lpfHz", "lpf_hz")) {
+    if (!finite || !lpf_in_range(value, g_source_hz)) {
+      return DSP_QUARTZ_PARAM_OUT_OF_RANGE;
+    }
+    // As tsMethod: writing the value in effect is a no-op, so echoing
+    // getState back does not pin the rate's default.
+    if (value != effective_lpf()) {
+      g_params.lpf_hz = value;
+      if (g_mode == DSP_QUARTZ_MODE_MOTOR) {
+        restart_measurement();
+      }
+    }
+    return DSP_QUARTZ_PARAM_OK;
+  }
+  if (name_is(param, "notchHz", "notch_hz")) {
+    if (!finite || !notch_in_range(value, g_source_hz)) {
+      return DSP_QUARTZ_PARAM_OUT_OF_RANGE;
+    }
+    if (value != g_params.notch_hz) {
+      g_params.notch_hz = value;
+      if (g_mode == DSP_QUARTZ_MODE_MOTOR) {
+        restart_measurement();
+      }
+    }
+    return DSP_QUARTZ_PARAM_OK;
+  }
+  if (name_is(param, "runMode", "run_mode")) {
+    if (!finite || value < 0.f ||
+        value >= static_cast<float>(DSP_QUARTZ_RUN_COUNT) ||
+        value != std::floor(value)) {
+      return DSP_QUARTZ_PARAM_OUT_OF_RANGE;
+    }
+    const auto rm = static_cast<dsp_quartz_run_mode_t>(static_cast<int>(value));
+    if (rm != g_params.run_mode) {
+      g_params.run_mode = rm;
+      if (g_mode == DSP_QUARTZ_MODE_MOTOR) {
+        restart_measurement();
+      }
+    }
+    return DSP_QUARTZ_PARAM_OK;
+  }
+  if (name_is(param, "pulseGate", "pulse_gate")) {
+    if (!finite ||
+        (value != 0.f && (value < kPulseGateMin || value > kPulseGateMax))) {
+      return DSP_QUARTZ_PARAM_OUT_OF_RANGE;
+    }
+    if (value != g_params.pulse_gate) {
+      g_params.pulse_gate = value;
+      if (g_mode == DSP_QUARTZ_MODE_MOTOR) {
+        restart_measurement();
+      }
+    }
+    return DSP_QUARTZ_PARAM_OK;
+  }
+  if (name_is(param, "notchQ", "notch_q")) {
+    if (!finite || value < kNotchQMin || value > kNotchQMax) {
+      return DSP_QUARTZ_PARAM_OUT_OF_RANGE;
+    }
+    if (value != g_params.notch_q) {
+      g_params.notch_q = value;
+      if (g_mode == DSP_QUARTZ_MODE_MOTOR && g_params.notch_hz > 0.f) {
         restart_measurement();
       }
     }
@@ -743,13 +921,31 @@ bool get_param(const char *param, float *out) noexcept {
     return true;
   }
   if (name_is(param, "tsMethod", "ts_method")) {
-    *out = g_params.ts == TimestampMethod::kXcorr
-               ? static_cast<float>(DSP_QUARTZ_TS_XCORR)
-               : static_cast<float>(DSP_QUARTZ_TS_THRESHOLD);
+    *out = static_cast<float>(ts_enum(effective_ts()));
     return true;
   }
   if (name_is(param, "kSigma", "k_sigma")) {
     *out = g_params.k_sigma;
+    return true;
+  }
+  if (name_is(param, "lpfHz", "lpf_hz")) {
+    *out = effective_lpf();
+    return true;
+  }
+  if (name_is(param, "notchHz", "notch_hz")) {
+    *out = effective_notch();
+    return true;
+  }
+  if (name_is(param, "notchQ", "notch_q")) {
+    *out = g_params.notch_q;
+    return true;
+  }
+  if (name_is(param, "pulseGate", "pulse_gate")) {
+    *out = g_params.pulse_gate;
+    return true;
+  }
+  if (name_is(param, "runMode", "run_mode")) {
+    *out = static_cast<float>(g_params.run_mode);
     return true;
   }
   return false;
@@ -765,10 +961,19 @@ void get(dsp_quartz_t *out) noexcept {
   q.timebase_ok = g_timebase_ok;
   q.gate_s = g_params.gate_s;
   q.fork_hz = static_cast<float>(kForkFrequencies[g_params.fork].hz());
-  q.ts_method = g_params.ts == TimestampMethod::kXcorr
-                    ? DSP_QUARTZ_TS_XCORR
-                    : DSP_QUARTZ_TS_THRESHOLD;
+  q.ts_method = ts_enum(effective_ts());
   q.k_sigma = g_params.k_sigma;
+  q.filter_on = g_mode == DSP_QUARTZ_MODE_MOTOR && g_analysis;
+  q.lpf_hz = effective_lpf();
+  q.notch_hz = effective_notch();
+  q.notch_q = g_params.notch_q;
+  q.pulse_gate = g_params.pulse_gate;
+  q.run_mode = g_params.run_mode;
+  q.completed_runs = g_completed_runs;
+  q.last = g_last;
+  if (q.last.reason == nullptr) {
+    q.last.reason = "";
+  }
   q.sample_loss_restarts = g_sample_loss_restarts;
   q.measurement_id = g_measurement_id;
   q.analysis = g_analysis;
@@ -819,6 +1024,14 @@ void get(dsp_quartz_t *out) noexcept {
     }
   }
   q.rate_valid = have_rate;
+  // Repeat: the headline is the last complete result once there is one;
+  // the running measurement stays in the mode's object (q.motor).
+  if (g_mode == DSP_QUARTZ_MODE_MOTOR &&
+      g_params.run_mode == DSP_QUARTZ_RUN_REPEAT && g_last.valid) {
+    q.headline_from_last = true;
+    q.rate_s_day = g_last.rate_s_day;
+    q.rate_valid = g_last.rate_valid;
+  }
   if (g_meas.done) {
     q.state = DSP_QUARTZ_STATE_DONE;
     q.reason = g_meas.done_reason;
@@ -917,6 +1130,23 @@ dsp_quartz_ts_method_t ts_method_from_name(const char *name) noexcept {
     }
   }
   return DSP_QUARTZ_TS_COUNT;
+}
+
+const char *run_mode_name(dsp_quartz_run_mode_t m) noexcept {
+  const auto i = static_cast<std::size_t>(m);
+  return i < kRunNames.size() ? kRunNames[i] : "unknown";
+}
+
+dsp_quartz_run_mode_t run_mode_from_name(const char *name) noexcept {
+  if (name == nullptr) {
+    return DSP_QUARTZ_RUN_COUNT;
+  }
+  for (std::size_t i = 0; i < kRunNames.size(); i++) {
+    if (equals_ignore_case(name, kRunNames[i])) {
+      return static_cast<dsp_quartz_run_mode_t>(i);
+    }
+  }
+  return DSP_QUARTZ_RUN_COUNT;
 }
 
 const char *param_result_name(dsp_quartz_param_result_t r) noexcept {

@@ -218,6 +218,15 @@ const char *control_api_quartz_ts_method_name(dsp_quartz_ts_method_t method);
  */
 dsp_quartz_ts_method_t control_api_quartz_ts_method_from_name(const char *name);
 
+/** @return "single" / "repeat" / "continuous" (static), or "unknown". */
+const char *control_api_quartz_run_mode_name(dsp_quartz_run_mode_t mode);
+
+/**
+ * @param name Run-mode name (case-insensitive).
+ * @return The run mode, or {@code DSP_QUARTZ_RUN_COUNT} if unknown.
+ */
+dsp_quartz_run_mode_t control_api_quartz_run_mode_from_name(const char *name);
+
 /**
  * @param status LCD progress.
  * @return {@code "detecting_period"}, {@code "no_pattern"},

@@ -37,6 +37,9 @@ const char *control_api_quartz_inhibition_name(dsp_quartz_inhibition_t) {
 const char *control_api_quartz_ts_method_name(dsp_quartz_ts_method_t) {
   return "";
 }
+const char *control_api_quartz_run_mode_name(dsp_quartz_run_mode_t) {
+  return "";
+}
 const char *control_api_quartz_lcd_status_name(dsp_quartz_lcd_status_t) {
   return "";
 }

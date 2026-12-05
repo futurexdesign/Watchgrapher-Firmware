@@ -188,6 +188,404 @@ void test_hpf_magnitude() {
   }
 }
 
+// -------------------------------------------- motor front-end filter
+
+/** @return |H(e^{jω})| of {@code n} sections at f (Hz). */
+double sections_gain(const quartz::Biquad *sos, std::size_t n, double f,
+                     double fs) {
+  const std::complex<double> z1 = std::polar(1.0, -2.0 * kPi * f / fs);
+  std::complex<double> h(1.0, 0.0);
+  for (std::size_t i = 0; i < n; i++) {
+    const auto &s = sos[i];
+    h *= (s.b0 + s.b1 * z1 + s.b2 * z1 * z1) /
+         (1.0 + s.a1 * z1 + s.a2 * z1 * z1);
+  }
+  return std::abs(h);
+}
+
+/** @return max |coefficient - want| over the sections. */
+double worst_coef(const quartz::Biquad *got, const double (*want)[5],
+                  std::size_t n) {
+  double worst = 0.0;
+  for (std::size_t i = 0; i < n; i++) {
+    const std::array<double, 5> g = {got[i].b0, got[i].b1, got[i].b2,
+                                     got[i].a1, got[i].a2};
+    for (std::size_t k = 0; k < 5; k++) {
+      worst = std::max(worst, std::fabs(g[k] - want[i][k]));
+    }
+  }
+  return worst;
+}
+
+void test_lpf_notch_coefficients() {
+  std::printf("LP8 / notch coefficients vs scipy (scipy 1.18.1)\n");
+  // butter(8, 15000, fs=48000) == butter(8, 7500, fs=24000) (same fc/fs).
+  static const double kLp15k48k[4][5] = {
+      {0.037949285182539656, 0.07589857036507931, 0.037949285182539656,
+       0.4015297435617977, 0.04924778446830736},
+      {1.0, 2.0, 1.0, 0.43285629050874586, 0.13110799658499447},
+      {1.0, 2.0, 1.0, 0.5057668649158772, 0.3216325091214368},
+      {1.0, 2.0, 1.0, 0.6484841164395344, 0.6945706597009513}};
+  static const double kLp10k48k[4][5] = {
+      {0.0029413737313347026, 0.005882747462669405, 0.0029413737313347026,
+       -0.26581450778095567, 0.02702839227176638},
+      {1.0, 2.0, 1.0, -0.28707625160012495, 0.10917746213927707},
+      {1.0, 2.0, 1.0, -0.33686368485246093, 0.3015413325515749},
+      {1.0, 2.0, 1.0, -0.4355599602276923, 0.6828744579254692}};
+  struct LpCase {
+    double fs, fc;
+    const double (*want)[5];
+  };
+  for (const LpCase &c : {LpCase{48000.0, 15000.0, kLp15k48k},
+                          LpCase{24000.0, 7500.0, kLp15k48k},
+                          LpCase{48000.0, 10000.0, kLp10k48k}}) {
+    const auto sos = quartz::design_butterworth_lowpass8(c.fs, c.fc);
+    check(sos.has_value(), "lp8 design succeeds");
+    if (!sos) {
+      continue;
+    }
+    char what[64];
+    std::snprintf(what, sizeof what, "LP8 max |coef - scipy| fc=%g fs=%g",
+                  c.fc, c.fs);
+    near(worst_coef(sos->data(), c.want, 4u), 0.0, 1e-12, what);
+  }
+  check(!quartz::design_butterworth_lowpass8(48000.0, 24000.0),
+        "lp8 fc at Nyquist rejected");
+
+  struct NotchCase {
+    double fs, f0, q;
+    double want[1][5];
+  };
+  const std::array<NotchCase, 3> notches = {{
+      {24000.0, 2500.0, 20.0,
+       {{0.9838995444653996, -1.561159980225299, 0.9838995444653996,
+         -1.561159980225299, 0.9677990889307992}}},
+      {48000.0, 21500.0, 20.0,
+       {{0.9341648139161358, 1.7691776164227553, 0.9341648139161358,
+         1.7691776164227553, 0.8683296278322716}}},
+      {48000.0, 1000.0, 5.0,
+       {{0.9870784354608405, -1.9572676852211013, 0.9870784354608405,
+         -1.9572676852211013, 0.974156870921681}}},
+  }};
+  for (const NotchCase &c : notches) {
+    const auto b = quartz::design_iirnotch(c.fs, c.f0, c.q);
+    check(b.has_value(), "notch design succeeds");
+    if (!b) {
+      continue;
+    }
+    char what[64];
+    std::snprintf(what, sizeof what, "notch max |coef - scipy| f0=%g fs=%g",
+                  c.f0, c.fs);
+    near(worst_coef(&*b, c.want, 1u), 0.0, 1e-12, what);
+  }
+  check(!quartz::design_iirnotch(48000.0, 0.0, 20.0), "notch f0 = 0 rejected");
+  check(!quartz::design_iirnotch(48000.0, 1000.0, 0.0), "notch Q = 0 rejected");
+}
+
+/** Measured |H| of the float32 cascade at f: 1 s settle, 0.5 s measured. */
+double measured_gain(quartz::MotorFilter &mf, double f, double fs) {
+  mf.reset();
+  const auto ratio = quartz::reduce_ratio(
+      {static_cast<uint32_t>(f * 2.0), 2u}, static_cast<uint32_t>(fs));
+  const auto settle = static_cast<std::size_t>(fs);
+  const auto measure = static_cast<std::size_t>(fs / 2.0);
+  std::vector<float> x(settle + measure);
+  constexpr double kAmp = 1e6;
+  for (std::size_t n = 0; n < x.size(); n++) {
+    x[n] = static_cast<float>(kAmp * std::cos(2.0 * kPi * f * n / fs));
+  }
+  mf.process(x.data(), x.data(), x.size());
+  const auto z = quartz::single_bin_dft(x.data() + settle, measure, *ratio,
+                                        settle);
+  return 2.0 * std::abs(z) / static_cast<double>(measure) / kAmp;
+}
+
+void test_motor_filter_response() {
+  std::printf("MotorFilter response at 48 kHz (HP4 400 Hz + LP8 15 kHz)\n");
+  constexpr double kFs = 48000.0;
+  static quartz::MotorFilter mf;
+  quartz::MotorFilterConfig cfg{};
+  cfg.lowpass_hz = 15000.0;
+  check(mf.configure(kFs, cfg), "configure HP4 + LP8");
+  check(mf.section_count() == 6u, "6 sections");
+  auto db = [](double g) { return 20.0 * std::log10(g); };
+  char what[80];
+  for (double f : {1000.0, 10000.0}) {
+    std::snprintf(what, sizeof what, "measured dB at %5.0f Hz", f);
+    near(db(measured_gain(mf, f, kFs)), 0.0, 0.05, what);
+  }
+  near(db(measured_gain(mf, 15000.0, kFs)), -3.0, 0.1,
+       "measured dB at 15000 Hz");
+  const double g215 = db(measured_gain(mf, 21500.0, kFs));
+  std::printf("  measured dB at 21500 Hz: %.1f\n", g215);
+  check(g215 < -90.0, "21.5 kHz below -90 dB");
+  near(db(sections_gain(mf.sections().data(), mf.section_count(), 21500.0,
+                        kFs)),
+       -97.1, 0.1, "designed dB at 21500 Hz");
+
+  cfg.notch_hz = 2500.0;
+  cfg.notch_q = 20.0;
+  check(mf.configure(kFs, cfg), "configure HP4 + LP8 + notch");
+  check(mf.section_count() == 7u, "7 sections");
+  const double gn = db(measured_gain(mf, 2500.0, kFs));
+  std::printf("  measured dB at the notch (2500 Hz): %.1f\n", gn);
+  check(gn < -40.0, "notch centre below -40 dB");
+  near(db(measured_gain(mf, 1000.0, kFs)), 0.0, 0.1,
+       "1 kHz still passes with the notch");
+
+  // HP4 only: identical output to Highpass4, sample for sample.
+  static quartz::Highpass4 hp;
+  check(hp.configure(kFs, 400.0), "Highpass4");
+  check(mf.configure(kFs, quartz::MotorFilterConfig{}), "HP4 only");
+  check(mf.section_count() == 2u, "2 sections");
+  Noise noise(7u);
+  std::vector<float> a(4800);
+  for (auto &v : a) {
+    v = static_cast<float>(1e5 * noise.next());
+  }
+  std::vector<float> b = a;
+  hp.process(a.data(), a.data(), a.size());
+  mf.process(b.data(), b.data(), b.size());
+  check(a == b, "HP4-only MotorFilter == Highpass4 bit for bit");
+
+  check(!mf.configure(kFs, quartz::MotorFilterConfig{400.0, 30000.0, 0.0,
+                                                     20.0}),
+        "LP8 above Nyquist refused");
+  check(mf.section_count() == 2u, "refused configure keeps the old one");
+}
+
+/**
+ * The settle period: no detection and no sigma contribution in the first
+ * {@code settle} samples. A pulse inside it is not reported; the same pulse
+ * after settle + calibration is.
+ */
+void test_motor_settle() {
+  std::printf("Motor settle period\n");
+  near(quartz::motor_settle_s(0.0, 20.0), 0.02, 0.0, "no notch: 20 ms");
+  near(quartz::motor_settle_s(2500.0, 20.0), 0.05, 1e-12,
+       "notch 2.5 kHz Q 20: 50 ms floor");
+  near(quartz::motor_settle_s(450.0, 50.0), 10.0 * 50.0 / (kPi * 450.0),
+       1e-12, "notch 450 Hz Q 50: 10 time constants");
+
+  constexpr uint32_t kFs = 48000u;
+  auto run = [&](double pulse_s, double notch_hz) {
+    static quartz::MotorTiming mt;
+    quartz::MotorTiming::Config cfg{};
+    cfg.filter.notch_hz = notch_hz;
+    cfg.filter.notch_q = 20.0;
+    check(mt.configure(kFs, cfg), "configure");
+    Noise noise(3u);
+    std::vector<int32_t> x(kFs / 2u);
+    const auto p0 = static_cast<std::size_t>(pulse_s * kFs);
+    for (std::size_t n = 0; n < x.size(); n++) {
+      double v = 1000.0 * noise.next();
+      if (n >= p0 && n < p0 + 240u) {
+        v += 200000.0; // 5 ms rectangle, 200 sigma
+      }
+      x[n] = static_cast<int32_t>(std::lround(v));
+    }
+    mt.process(x.data(), x.size());
+    return mt.pulse_count();
+  };
+  // Detection arms after settle + 80 ms of calibration.
+  check(run(0.01, 0.0) == 0u, "pulse at 10 ms (inside 20 ms settle): none");
+  check(run(0.30, 0.0) == 1u, "pulse at 300 ms: detected");
+  check(run(0.04, 2500.0) == 0u, "notch: pulse at 40 ms (inside 50 ms): none");
+  check(run(0.30, 2500.0) == 1u, "notch: pulse at 300 ms: detected");
+  // A notch switched on at stream start rings; with the settle no false
+  // pulse appears on noise alone.
+  {
+    static quartz::MotorTiming mt;
+    quartz::MotorTiming::Config cfg{};
+    cfg.filter.notch_hz = 2500.0;
+    check(mt.configure(kFs, cfg), "configure notch");
+    Noise noise(5u);
+    std::vector<int32_t> x(kFs);
+    for (auto &v : x) {
+      v = static_cast<int32_t>(std::lround(300000.0 + 1000.0 * noise.next()));
+    }
+    mt.process(x.data(), x.size());
+    check(mt.pulse_count() == 0u, "DC step + notch: no false pulse");
+  }
+}
+
+/**
+ * Lead lobe (bench watch): each drive pulse starts with a lobe of the
+ * opposite polarity that peaks 3 samples in and ends by sample 10, then the
+ * main lobe, 14.6-15.4 samples after the onset for + pulses and two samples
+ * later still for - pulses, i.e. either side of the reference's 16-sample
+ * peak search.
+ * Run with the pulse gate off, so neither the gate nor the detector restart
+ * can hide the effect: with the reference peak search some pulses are timed
+ * on one lobe and some on the other (same polarity twice, false jumps);
+ * timing the first lobe always picks the same one.
+ *
+ * @return {same-polarity neighbours, inhibition events, residual (us)}.
+ */
+std::array<double, 3> run_lead_lobe(double main_off, double lead_amp,
+                                    quartz::MotorTiming::LobeSelect lobe,
+                                    float gate) {
+  constexpr double kFs = 48000.0;
+  static quartz::MotorTiming mt;
+  quartz::MotorTiming::Config cfg{};
+  cfg.method = quartz::TimestampMethod::kXcorr;
+  cfg.filter.lowpass_hz = 15000.0;
+  cfg.gate_ratio = gate;
+  cfg.lobe = lobe;
+  check(mt.configure(48000u, cfg), "configure lead-lobe run");
+  Noise noise(9u);
+  const double period = kFs * (1.0 - 2.0 / 86400.0);
+  const double t0 = 0.5 * kFs + 0.37;
+  std::array<int32_t, 240> l{};
+  for (uint64_t i0 = 0; i0 < static_cast<uint64_t>(20 * kFs); i0 += 240) {
+    for (std::size_t j = 0; j < 240; j++) {
+      const auto i = static_cast<double>(i0 + j);
+      double x = 1000.0 * noise.next();
+      const double k = std::floor((i - t0) / period);
+      if (k >= 0.0) {
+        const double d = i - (t0 + k * period);
+        const double pol = (static_cast<uint64_t>(k) % 2u) == 0u ? 1.0 : -1.0;
+        // Lead lobe shaped like the bench watch's first lobe: rises to its
+        // peak 3 samples in, back to zero by sample 10 (before the main lobe).
+        if (d > 0.0 && d < 10.0) {
+          const double shape = d < 3.0 ? d / 3.0 : (10.0 - d) / 7.0;
+          x -= pol * lead_amp * 200000.0 * shape;
+        }
+        const double dm = d - (pol > 0.0 ? main_off : main_off + 2.0);
+        if (dm > 0.0 && dm < 240.0) {
+          x += pol * 200000.0 * std::min(dm, 1.0);
+        }
+      }
+      l[j] = static_cast<int32_t>(std::lround(x));
+    }
+    mt.process(l.data(), l.size());
+  }
+  int same = 0;
+  int prev = 0;
+  const auto n = static_cast<int>(
+      std::min<uint32_t>(mt.pulse_count(), quartz::MotorTiming::kRecentPulses));
+  for (int i = n - 1; i >= 0; i--) {
+    const auto p = mt.recent(static_cast<std::size_t>(i));
+    if (p && prev != 0 && p->polarity == prev) {
+      same++;
+    }
+    prev = p ? p->polarity : prev;
+  }
+  const auto r = mt.solve();
+  return {static_cast<double>(same),
+          r ? static_cast<double>(r->inhibition_events) : -1.0,
+          r ? r->residual_rms_us : -1.0};
+}
+
+/**
+ * Bench case (an older watch without inhibition, 2026-12): each drive pulse
+ * starts with a ~1 M lobe 0.1 ms in, rings for ~3 ms, then a turn-off spike
+ * 3.5x as strong 7.8 ms after onset; a 5 Hz interferer from another device
+ * on the bench (its own clock, 73 ppm off) adds bursts about a third as
+ * strong, some ~19 ms before a drive pulse. Before the fix the detector jumped to the turn-off spike on
+ * some pulses and the interference bursts reached the fit: rates of
+ * +300 000 s/d and false inhibition events. Now: every drive pulse is timed
+ * on its start, no event, and the rate is right.
+ *
+ * @param watch_s Seconds of watch signal; after that only interference
+ *        (the watch was taken off the stand).
+ * @param total_s Seconds fed.
+ */
+struct BenchRun {
+  uint32_t pulses;
+  uint32_t events;
+  double rate;
+  double resid;
+  bool relock;
+};
+BenchRun run_bench(double watch_s, double total_s) {
+  constexpr double kFs = 48000.0;
+  static quartz::MotorTiming mt;
+  quartz::MotorTiming::Config cfg{};
+  cfg.method = quartz::TimestampMethod::kXcorr;
+  cfg.filter.lowpass_hz = 15000.0;
+  cfg.gate_ratio = 0.25f;
+  cfg.lobe = quartz::MotorTiming::LobeSelect::kAuto;
+  check(mt.configure(48000u, cfg), "configure bench run");
+  Noise noise(21u);
+  const double rate = 4.75; // s/d, watch fast
+  const double period = kFs / (1.0 + rate / 86400.0);
+  const double t0 = 0.6667 * kFs;
+  const double ip = 0.2 * kFs / (1.0 + 73e-6); // interferer period
+  const double i0 = t0 - 0.019 * kFs;          // 19 ms before a pulse
+  // A decaying ring: amplitude a, frequency f (Hz), time constant tau (s).
+  const auto ring = [&](double d, double a, double f, double tau) {
+    return d < 0.0 ? 0.0
+                   : a * std::exp(-d / (tau * kFs)) *
+                         std::sin(2.0 * 3.14159265358979 * f * d / kFs);
+  };
+  bool relock = false;
+  std::array<int32_t, 240> l{};
+  for (uint64_t b0 = 0; b0 < static_cast<uint64_t>(total_s * kFs); b0 += 240) {
+    for (std::size_t j = 0; j < 240; j++) {
+      const auto i = static_cast<double>(b0 + j);
+      double x = 12000.0 * noise.next();
+      const double k = std::floor((i - t0) / period);
+      if (k >= 0.0 && i < watch_s * kFs) {
+        const double d = i - (t0 + k * period);
+        const double pol = (static_cast<uint64_t>(k) % 2u) == 0u ? 1.0 : -1.0;
+        x += pol * ring(d, 1.0e6, 2500.0, 1.0e-3);        // drive pulse
+        x -= pol * ring(d - 0.0078 * kFs, 3.5e6, 2500.0, 0.3e-3); // turn-off
+      }
+      const double ki = std::floor((i - i0) / ip);
+      if (ki >= 0.0) {
+        x -= ring(i - (i0 + ki * ip), 0.45e6, 4000.0, 0.15e-3);
+      }
+      l[j] = static_cast<int32_t>(std::lround(x));
+    }
+    mt.process(l.data(), l.size());
+    relock = mt.take_relock() || relock;
+  }
+  const auto r = mt.solve();
+  return BenchRun{mt.pulse_count(), r ? r->inhibition_events : 99u,
+                  r ? r->rate_without_inhibition_s_per_day : 0.0,
+                  r ? r->residual_rms_us : -1.0, relock};
+}
+
+void test_bench_interference() {
+  std::printf("Bench watch: turn-off spike and 5 Hz interference\n");
+  const BenchRun r = run_bench(60.0, 60.0);
+  std::printf("  pulses %u events %u rate %+.4f s/d resid %.2f us\n", r.pulses,
+              r.events, r.rate, r.resid);
+  check(r.pulses >= 55u && r.pulses <= 60u, "about one pulse per second");
+  check(r.events == 0u, "no false inhibition event");
+  near(r.rate, 4.75, 0.01, "rate (s/d)");
+  check(r.resid < 5.0, "residual under 5 us");
+  check(!r.relock, "grid kept");
+  // Watch removed after 20 s: only interference; the grid is lost.
+  const BenchRun g = run_bench(20.0, 45.0);
+  check(g.relock, "watch removed: new measurement requested");
+}
+
+void test_lead_lobe() {
+  std::printf("Two-lobe drive pulses: lobe selection\n");
+  using LS = quartz::MotorTiming::LobeSelect;
+  int failures_ref = 0;
+  for (double amp : {0.45, 0.6}) {
+    for (double off : {14.6, 15.0, 15.4}) {
+      const auto ref = run_lead_lobe(off, amp, LS::kReference, 0.f);
+      const auto sec = run_lead_lobe(off, amp, LS::kSecond, 0.f);
+      const auto aut = run_lead_lobe(off, amp, LS::kAuto, 0.25f);
+      std::printf("  lead %.2f main +%.1f: reference same-pol %.0f events %.0f "
+                  "resid %.2f | second %.0f/%.0f/%.2f | auto %.0f/%.0f/%.2f us\n",
+                  amp, off, ref[0], ref[1], ref[2], sec[0], sec[1], sec[2],
+                  aut[0], aut[1], aut[2]);
+      failures_ref += (ref[0] > 0.0 || ref[1] > 0.0) ? 1 : 0;
+      check(sec[0] == 0.0 && sec[1] == 0.0 && sec[2] < 1.5,
+            "second lobe: the same lobe every time");
+      check(aut[0] == 0.0 && aut[1] == 0.0 && aut[2] < 1.5,
+            "auto: the same lobe every time");
+    }
+  }
+  check(failures_ref >= 4, "reference peak search flips between lobes "
+                           "(negative control)");
+}
+
 // ----------------------------------------------------------- DFT helpers
 
 void test_reduce_ratio() {
@@ -420,7 +818,8 @@ void test_motor_fit() {
           "inhibition period exactly 10 s");
     check(r->inhibition_events == 3u, "three events");
     // dev_k (as in motor_rate()) does not remove the polarity term, so a
-    // jump across an odd-to-even interval also carries 2c = +4 us here.
+    // jump across an odd-to-even interval also carries 2c = +4 us here
+    // (the jump test's polarity model starts at |d| = 5 us).
     near(r->jump_mean_us, 122.0703125 + 4.0, 1e-4,
          "jump size (us), incl. 2c polarity term");
     check(r->n_at_8192 == 1u, "n at 8192 Hz = 1");
@@ -605,10 +1004,13 @@ void incremental_sweep(const char *label, double c_max, double noise_max,
     mismatches++;
     // A legitimate difference: the 20 µs event test misfired (or missed)
     // in at least one solver. The global and windowed medians then sit on
-    // different sides of a borderline interval.
+    // different sides of a borderline interval. Or the fit has no residual
+    // degrees of freedom (3 pulses, 3 parameters): the batch residual is
+    // exactly 0 and the incremental identity leaves round-off.
     const bool legit =
         inc && bat &&
-        (inc->inhibition_events != truth || bat->inhibition_events != truth);
+        (inc->inhibition_events != truth || bat->inhibition_events != truth ||
+         bat->pulses <= 3u);
     explained += legit ? 1 : 0;
     std::printf("  %s trial %d: N=%zu step=%g c=%+.2f us noise=%.2f us "
                 "events truth %u inc %u batch %u, raw %+.6f / %+.6f\n",
@@ -1104,6 +1506,11 @@ void test_ppm() {
 int main() {
   test_hpf_coefficients();
   test_hpf_magnitude();
+  test_lpf_notch_coefficients();
+  test_motor_filter_response();
+  test_motor_settle();
+  test_lead_lobe();
+  test_bench_interference();
   test_reduce_ratio();
   test_goertzel_phase();
   test_unwrap();

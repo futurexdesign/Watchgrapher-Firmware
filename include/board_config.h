@@ -120,6 +120,15 @@
 #endif
 
 /**
+ * ADC LEFT-channel pickup MUX select (CD74HC4053E, pickup_mux.h): LOW = mechanical pickup,
+ * HIGH = inductive coil. [board_pico2] sets GP22 (Pico 2 and Pico 2 W);
+ * −1 = no MUX on this board (calls are no-ops).
+ */
+#ifndef PICKUP_MUX_GPIO
+#define PICKUP_MUX_GPIO (-1)
+#endif
+
+/**
  * PCM1808 I²S + MCLK defaults (Kiwi / legacy bench wiring).
  * Pico 2 PCB overrides via {@code platformio.ini} ({@code pico2_pcm1808}):
  * MCLK GP21, LRCK GP20, DOUT GP19, BCK GP18.

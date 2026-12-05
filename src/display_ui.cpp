@@ -24,7 +24,7 @@
  * gap wherever there was no lock.
  *
  * In USB microphone mode (snapshot {@code standalone} false) everything below
- * the header rule is replaced by a "USB AUDIO" section (see
+ * the header rule is replaced by "USB AUDIO" and input/output meters (see
  * {@link draw_usb_audio}); the header is unchanged. The trend keeps sampling
  * as above, so it is intact when the user switches back to standalone.
  *
@@ -51,6 +51,7 @@
 #include <Wire.h>
 #include <hardware/sync.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -67,7 +68,8 @@ namespace {
 
 constexpr int16_t kSize = 128;
 constexpr uint32_t kI2cHz = 400000u;  /* SH1107 fast-mode limit; 2 KB ≈ 55 ms */
-constexpr uint32_t kFrameMs = 500u;   /* 2 Hz: the rolling means move slowly */
+constexpr uint32_t kFrameMs = 500u;    /* 2 Hz for timing readouts and idle */
+constexpr uint32_t kUsbFrameMs = 50u;  /* Animate between DSP snapshots. */
 constexpr uint32_t kTrendMs = 1000u;  /* one trend column per second */
 constexpr uint32_t kProbeMs = 2000u;  /* look for a (re)connected display */
 constexpr uint32_t kRecheckMs = 5000u;
@@ -114,12 +116,14 @@ uint32_t g_trend_head = 0;
  * applies them on its next frame. Single 32-bit words, so no lock is needed.
  */
 volatile uint32_t g_contrast_req = DISPLAY_CONTRAST;
-volatile uint32_t g_period_req = kFrameMs;
+volatile uint32_t g_period_req = 0u; /* 0 = choose the period by mode */
+volatile uint32_t g_default_period_ms = kFrameMs;
 uint8_t g_contrast_applied = 0; /* 0 = not sent since init */
 
-/** Frame-buffer hash of the last frame sent; the I²C write is skipped if equal. */
-uint32_t g_last_hash = 0;
-bool g_have_hash = false;
+/** The SH1107 stores one byte per column in each eight-row page. */
+constexpr uint8_t kPageCount = kSize / 8;
+std::array<uint8_t, kSize * kPageCount> g_sent_frame{};
+bool g_sent_frame_valid = false;
 
 /**
  * GPS badge: "GPS" in a 23 × 11 pill, inverse (solid) when {@code locked},
@@ -149,7 +153,7 @@ void draw_gps(int16_t x0, int16_t y0, bool locked) {
  *
  * The rune sits at (x0 + 3, y0 + 1): (11 - 5) / 2 = 3 px each side
  * horizontally and (11 - 9) / 2 = 1 px vertically. The state is part of the
- * frame buffer, so a change redraws through the frame-hash skip.
+ * frame buffer, so a change is picked up by the page diff.
  */
 void draw_ble(int16_t x0, int16_t y0, bool connected) {
   const uint16_t rune = connected ? SH110X_BLACK : SH110X_WHITE;
@@ -162,20 +166,6 @@ void draw_ble(int16_t x0, int16_t y0, bool connected) {
                      kUiBleRune, kUiBleRuneW, kUiBleRuneH, rune);
 }
 
-uint32_t frame_hash() {
-  const uint8_t *p = g_oled->getBuffer();
-  uint32_t h = 2166136261u; /* FNV-1a */
-  for (uint32_t i = 0; i < kSize * kSize / 8u; i++) {
-    h = (h ^ p[i]) * 16777619u;
-  }
-  return h;
-}
-
-bool probe_addr(uint8_t addr) {
-  bus().beginTransmission(addr);
-  return bus().endTransmission() == 0;
-}
-
 /** Publishes {@code g_status} edits made inside {@code fn} (seqlock writer). */
 template <typename F> void update_status(F fn) {
   g_status_seq = g_status_seq + 1u;
@@ -183,6 +173,80 @@ template <typename F> void update_status(F fn) {
   fn(g_status);
   __dmb();
   g_status_seq = g_status_seq + 1u;
+}
+
+/** Writes a column span in the SH1107's page addressing mode. */
+bool write_page_span(uint8_t page, uint8_t first, const uint8_t *data, size_t n) {
+  constexpr uint8_t kCommand = 0x00;
+  constexpr uint8_t kData = 0x40;
+  constexpr size_t kChunkBytes = 31; /* Leave one byte for the control prefix. */
+  const uint8_t address[] = {kCommand, static_cast<uint8_t>(0xB0 | page),
+                             static_cast<uint8_t>(0x10 | (first >> 4)),
+                             static_cast<uint8_t>(first & 0x0F)};
+  TwoWire &wire = bus();
+  wire.beginTransmission(g_addr);
+  const size_t address_bytes = wire.write(address, sizeof(address));
+  if (wire.endTransmission() != 0 || address_bytes != sizeof(address)) {
+    return false;
+  }
+  while (n > 0) {
+    const size_t chunk = std::min(n, kChunkBytes);
+    wire.beginTransmission(g_addr);
+    const size_t prefix_bytes = wire.write(kData);
+    const size_t data_bytes = wire.write(data, chunk);
+    if (wire.endTransmission() != 0 || prefix_bytes != 1 || data_bytes != chunk) {
+      return false;
+    }
+    data += chunk;
+    n -= chunk;
+    yield();
+  }
+  return true;
+}
+
+/**
+ * Sends the span between the first and last changed column on each page.
+ * Compare the native frame buffers after GFX has applied the rotation.
+ */
+void flush_frame() {
+  const uint8_t *frame = g_oled->getBuffer();
+  bool changed = false;
+  for (uint8_t page = 0; page < kPageCount; ++page) {
+    const size_t offset = static_cast<size_t>(page) * kSize;
+    const uint8_t *pixels = frame + offset;
+    const uint8_t *sent = g_sent_frame.data() + offset;
+    int16_t first = 0;
+    int16_t end = kSize;
+    if (g_sent_frame_valid) {
+      while (first < end && pixels[first] == sent[first]) {
+        ++first;
+      }
+      while (end > first && pixels[end - 1] == sent[end - 1]) {
+        --end;
+      }
+    }
+    if (first == end) {
+      continue;
+    }
+    if (!write_page_span(page, static_cast<uint8_t>(first), pixels + first, end - first)) {
+      /* The panel may have accepted only part of the frame. Resync next time. */
+      g_sent_frame_valid = false;
+      return;
+    }
+    changed = true;
+  }
+  if (changed) {
+    memcpy(g_sent_frame.data(), frame, g_sent_frame.size());
+    g_sent_frame_valid = true;
+    update_status([](display_ui_status_t &st) { st.frames_sent++; });
+  } else {
+    update_status([](display_ui_status_t &st) { st.frames_skipped++; });
+  }
+}
+
+bool probe_addr(uint8_t addr) {
+  bus().beginTransmission(addr);
+  return bus().endTransmission() == 0;
 }
 
 /** Records every 7-bit address that ACKs (for the CLI {@code display} report). */
@@ -230,7 +294,7 @@ bool init_display(uint8_t addr) {
   g_oled->setRotation(DISPLAY_ROTATION);
   g_oled->cp437(true);
   g_contrast_applied = 0;
-  g_have_hash = false;
+  g_sent_frame_valid = false;
   return true;
 }
 
@@ -687,18 +751,125 @@ void draw_centred(const char *text, uint8_t size, int16_t y) {
   g_oled->print(text);
 }
 
-/**
- * Main section of the USB microphone mode, below the header rule: the device
- * only streams audio and the host measures, so there is no readout to show.
- * "USB" over "AUDIO" at size 3 (54 and 90 px wide) is the largest text that
- * fits: "USB AUDIO" on one line is 162 px at size 3 and only 108 px at size 2.
- * Two small lines say what the screen is not showing.
- */
+/** The floor used for silence by the web meter. */
+constexpr float kMeterSilenceDb = -120.f;
+
+/** Converts a linear amplitude to dBFS. */
+float meter_dbfs(float amplitude) {
+  if (!std::isfinite(amplitude) || amplitude <= 0.f) {
+    return kMeterSilenceDb;
+  }
+  return std::max(kMeterSilenceDb, 20.f * std::log10(amplitude));
+}
+
+/** Display state for one bar and its peak marker, in dBFS. */
+struct AudioMeter {
+  float rms_db = kMeterSilenceDb;
+  float peak_db = kMeterSilenceDb;
+  uint32_t hold_ms = 0;
+};
+
+AudioMeter g_meter_in;
+AudioMeter g_meter_out;
+uint32_t g_meter_last_ms = 0;
+bool g_meters_active = false;
+
+/** Smooths the RMS bar in dBFS and holds new peaks before letting them fall. */
+void update_audio_meter(AudioMeter &meter, const ui_audio_level_t &level,
+                        uint32_t elapsed_ms, bool starting) {
+  constexpr float kRmsAttackMs = 70.f;
+  constexpr float kRmsReleaseMs = 300.f;
+  constexpr uint32_t kPeakHoldMs = 350u;
+  constexpr float kPeakFallDbPerMs = 0.036f;
+  const float rms = meter_dbfs(level.rms);
+  const float peak = meter_dbfs(level.peak);
+  if (starting) {
+    meter = {rms, peak, kPeakHoldMs};
+    return;
+  }
+
+  const float tau = rms > meter.rms_db ? kRmsAttackMs : kRmsReleaseMs;
+  const float elapsed = static_cast<float>(elapsed_ms);
+  meter.rms_db += (rms - meter.rms_db) * (1.f - std::exp(-elapsed / tau));
+  if (std::fabs(rms - meter.rms_db) < 0.1f) {
+    meter.rms_db = rms;
+  }
+
+  const uint32_t held_ms = std::min(elapsed_ms, meter.hold_ms);
+  meter.hold_ms -= held_ms;
+  const float fall_db = kPeakFallDbPerMs * static_cast<float>(elapsed_ms - held_ms);
+  if (peak >= meter.peak_db) {
+    meter.peak_db = peak;
+    meter.hold_ms = kPeakHoldMs;
+  } else {
+    meter.peak_db = std::max(peak, meter.peak_db - fall_db);
+  }
+}
+
+/** Advances meter animation only while USB microphone capture is running. */
+void update_audio_meters(const ui_snapshot_t &s, bool have, uint32_t now) {
+  if (!have || !s.streaming || s.standalone) {
+    g_meter_in = {};
+    g_meter_out = {};
+    g_meters_active = false;
+    return;
+  }
+  const uint32_t elapsed_ms = now - g_meter_last_ms;
+  update_audio_meter(g_meter_in, s.audio_in, elapsed_ms, !g_meters_active);
+  update_audio_meter(g_meter_out, s.audio_out, elapsed_ms, !g_meters_active);
+  g_meter_last_ms = now;
+  g_meters_active = true;
+}
+
+/** Prints a whole dBFS reading, using a dash for silence. */
+void format_meter_db(float db, char *out, size_t size) {
+  if (db <= -119.f) {
+    snprintf(out, size, "--");
+  } else {
+    snprintf(out, size, "%.0f", static_cast<double>(db));
+  }
+}
+
+/** Draws RMS as a fill and peak as a taller marker on the same dBFS scale. */
+void draw_audio_meter(const char *label, int16_t y, const AudioMeter &meter) {
+  constexpr int16_t kX = 2;
+  constexpr int16_t kW = kSize - 2 * kX;
+  constexpr int16_t kH = 12;
+  constexpr int16_t kInteriorW = kW - 2;
+  const auto width = [](float db) {
+    constexpr float kMinDb = -90.f;
+    const float fraction = (std::clamp(db, kMinDb, 0.f) - kMinDb) / -kMinDb;
+    return static_cast<int16_t>(std::lround(fraction * kInteriorW));
+  };
+  char rms[8], peak[8], values[18];
+  format_meter_db(meter.rms_db, rms, sizeof(rms));
+  format_meter_db(meter.peak_db, peak, sizeof(peak));
+  snprintf(values, sizeof(values), "%s / %s", rms, peak);
+  g_oled->setTextSize(1);
+  g_oled->setCursor(kX, y);
+  g_oled->print(label);
+  g_oled->setCursor(kSize - kX - text_w(values, 1), y);
+  g_oled->print(values);
+
+  const int16_t bar_y = y + 10;
+  g_oled->drawRect(kX, bar_y, kW, kH, SH110X_WHITE);
+  const int16_t rms_w = width(meter.rms_db);
+  const int16_t peak_w = width(meter.peak_db);
+  if (rms_w > 0) {
+    g_oled->fillRect(kX + 1, bar_y + 3, rms_w, kH - 6, SH110X_WHITE);
+  }
+  if (peak_w > 0) {
+    g_oled->drawFastVLine(kX + peak_w, bar_y + 1, kH - 2, SH110X_WHITE);
+  }
+}
+
+/** Draws the USB microphone title and levels below either header. */
 void draw_usb_audio() {
-  draw_centred("USB", 3, 32);
-  draw_centred("AUDIO", 3, 58);
-  draw_centred("timing on host", 1, 98);
-  draw_centred("analysis off", 1, 109);
+  draw_centred("USB AUDIO", 2, 23);
+  draw_audio_meter("IN", 46, g_meter_in);
+  draw_audio_meter("OUT", 75, g_meter_out);
+  draw_centred("RMS / PEAK dBFS", 1, 103);
+  draw_centred("timing on host", 1, 117);
 }
 
 /** Quartz frame: header, then the layout of the active mode. */
@@ -741,18 +912,7 @@ void render(const ui_snapshot_t &s, bool have) {
     }
   }
 
-  /* Most frames are identical (the rolling means and trend move at ~1 Hz):
-   * only send a frame that changed, so the panel is written as little as
-   * possible. */
-  const uint32_t h = frame_hash();
-  if (g_have_hash && h == g_last_hash) {
-    update_status([](display_ui_status_t &st) { st.frames_skipped++; });
-    return;
-  }
-  g_oled->display();
-  g_last_hash = h;
-  g_have_hash = true;
-  update_status([](display_ui_status_t &st) { st.frames_sent++; });
+  flush_frame();
 }
 
 } // namespace
@@ -788,7 +948,8 @@ void display_ui_get_settings(uint8_t *contrast, uint32_t *period_ms) {
     *contrast = static_cast<uint8_t>(g_contrast_req);
   }
   if (period_ms) {
-    *period_ms = g_period_req;
+    const uint32_t requested = g_period_req;
+    *period_ms = requested != 0u ? requested : g_default_period_ms;
   }
 }
 
@@ -868,9 +1029,14 @@ void display_ui_loop(void) {
     trend_push(ok ? s.avg.rate_s_day : NAN);
   }
 
+  update_audio_meters(s, have, now);
   render(s, have);
 
-  const uint32_t period = g_period_req;
+  const uint32_t default_period =
+      have && s.streaming && !s.standalone ? kUsbFrameMs : kFrameMs;
+  g_default_period_ms = default_period;
+  const uint32_t requested = g_period_req;
+  const uint32_t period = requested != 0u ? requested : default_period;
   const uint32_t spent = millis() - now;
   delay(spent < period ? period - spent : 1u);
 }

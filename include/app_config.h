@@ -70,13 +70,15 @@
 
 /*
  * Initial guess for how many times each PCM1808 frame is repeated into the
- * 48 kHz USB ring (2 = codec at 24 kHz, 512 fs straps; 1 = 48 kHz, 256 fs).
- * Used only until the capture path has measured the real frame rate (about
- * 1 s after start), after which the measured value wins. Setting it right
- * avoids a brief pitch / underrun glitch on the first stream after boot.
+ * 48 kHz USB ring (1 = 48 kHz, 256 fs straps, as built; 2 = codec at 24 kHz,
+ * 512 fs). Used only until the capture path has measured the real frame rate
+ * (about 1 s after start), after which the measured value wins. Setting it
+ * right avoids a brief pitch / underrun glitch on the first stream after
+ * boot. (It was 2 while the PIO dropped every other frame, which made a
+ * 48 kHz codec measure as 24 kHz.)
  */
 #ifndef PCM1808_OUTPUT_UPSAMPLE
-#define PCM1808_OUTPUT_UPSAMPLE     2
+#define PCM1808_OUTPUT_UPSAMPLE     1
 #endif
 #if PCM1808_OUTPUT_UPSAMPLE < 1 || PCM1808_OUTPUT_UPSAMPLE > 2
 #error "PCM1808_OUTPUT_UPSAMPLE must be 1 or 2"

@@ -20,6 +20,7 @@
  *   test_quartz_engine docs/handoff/vectors
  */
 
+#include "quartz/motor_timing.h"
 #include "quartz/quartz_engine.h"
 #include "quartz/quartz_types.h"
 #include "wav24.h"
@@ -80,7 +81,11 @@ void fake_block_timed(uint32_t us) noexcept {
   g_timed_last = us;
 }
 
-/** Fresh engine with the fakes, a verified 48 kHz timebase, no calibration. */
+/** Capture rate of the vector set under test (48 or 24 kHz, from the WAVs). */
+uint32_t g_rate = qe::kRate48kHz;
+
+/** Fresh engine with the fakes, a verified timebase at {@link g_rate}, no
+ * calibration. */
 void fresh_engine() {
   g_cal = qe::Calibration{};
   qe::Hooks h{};
@@ -88,8 +93,11 @@ void fresh_engine() {
   h.now_us = fake_now_us;
   h.block_timed = fake_block_timed;
   qe::init(h);
-  qe::set_source_rate(qe::kRateHz);
+  qe::set_source_rate(g_rate);
   qe::set_timebase(true);
+  // These tests check a single measurement up to its gate; the run modes
+  // (default repeat) have their own test.
+  (void)qe::set_param("runMode", static_cast<float>(DSP_QUARTZ_RUN_SINGLE));
 }
 
 /** @return A snapshot. */
@@ -192,7 +200,10 @@ void test_names_and_params() {
   float v = -1.f;
   check(qe::get_param("gate", &v) && v == 0.f, "default gate 0");
   check(qe::get_param("forkHz", &v) && v == 360.f, "default fork 360");
-  check(qe::get_param("ts_method", &v) && v == 0.f, "default threshold");
+  check(qe::get_param("ts_method", &v) &&
+            v == static_cast<float>(qe::default_ts_method(
+                     g_rate, qe::default_lpf_hz(g_rate))),
+        "default ts method of the rate");
   check(qe::get_param("kSigma", &v) && v == 8.f, "default kSigma 8");
 
   check(!qe::set_param("gate", 2.f), "gate 2 refused");
@@ -262,6 +273,119 @@ void test_names_and_params() {
         "fit constants published in every motor state");
 }
 
+/**
+ * Defaults per rate and the user overrides: LP8 15 kHz at 48 kHz and off at
+ * 24 kHz; the timestamp method is xcorr unless the edge is clean (48 kHz
+ * with LP8 off); an explicit choice holds at every rate; writing the value
+ * in effect keeps the default automatic.
+ */
+void test_ts_default() {
+  std::printf("-- timestamp method and filter defaults per rate\n");
+  fresh_engine();
+  check(qe::set_mode(DSP_QUARTZ_MODE_MOTOR), "set motor");
+  qe::set_source_rate(qe::kRate48kHz);
+  auto q = snap();
+  check(q.lpf_hz == 15000.f && q.notch_hz == 0.f && q.notch_q == 20.f,
+        "48 kHz: LP8 15 kHz, notch off, Q 20");
+  check(q.ts_method == DSP_QUARTZ_TS_XCORR, "48 kHz + LP8: xcorr");
+  check(q.filter_on, "filter on in motor mode");
+  qe::set_source_rate(qe::kRate24kHz);
+  q = snap();
+  check(q.lpf_hz == 0.f && q.ts_method == DSP_QUARTZ_TS_XCORR,
+        "24 kHz: LP8 off, xcorr");
+  float v = -1.f;
+  check(qe::get_param("tsMethod", &v) && v == 1.f, "24 kHz: param reads xcorr");
+
+  // LP8 off at 48 kHz gives the clean edge back: threshold.
+  qe::set_source_rate(qe::kRate48kHz);
+  check(qe::set_param("lpfHz", 0.f), "lpf off");
+  check(snap().lpf_hz == 0.f && snap().ts_method == DSP_QUARTZ_TS_THRESHOLD,
+        "48 kHz, LP8 off: threshold");
+  check(qe::set_param("lpf_hz", 15000.f), "lpf back on (alias)");
+  check(snap().ts_method == DSP_QUARTZ_TS_XCORR, "LP8 on again: xcorr");
+
+  // Explicit threshold holds at both rates and with LP8 on.
+  check(qe::set_param("tsMethod", 0.f), "threshold explicit");
+  check(snap().ts_method == DSP_QUARTZ_TS_THRESHOLD, "explicit at 48 kHz");
+  qe::set_source_rate(qe::kRate24kHz);
+  check(snap().ts_method == DSP_QUARTZ_TS_THRESHOLD, "explicit at 24 kHz");
+
+  // Echoing the default back keeps it automatic.
+  fresh_engine();
+  qe::set_source_rate(qe::kRate24kHz);
+  check(qe::set_param("tsMethod", 1.f), "echo xcorr at 24 kHz");
+  check(qe::set_param("lpfHz", 0.f), "echo lpf 0 at 24 kHz");
+  qe::set_source_rate(qe::kRate48kHz);
+  check(snap().lpf_hz == 15000.f && snap().ts_method == DSP_QUARTZ_TS_XCORR,
+        "echoed defaults stay automatic");
+
+  // Setting the method in effect does not restart.
+  fresh_engine();
+  check(qe::set_mode(DSP_QUARTZ_MODE_MOTOR), "set motor");
+  feed("ind_pulses_1mV.wav");
+  const uint32_t id = snap().measurement_id;
+  check(qe::set_param("tsMethod", static_cast<float>(snap().ts_method)),
+        "method in effect");
+  check(qe::set_param("lpfHz", snap().lpf_hz), "lpf in effect");
+  check(snap().measurement_id == id && snap().motor.pulses == 3u,
+        "values in effect: no restart");
+}
+
+/** Filter parameters: ranges per rate, restarts, mode gating. */
+void test_filter_params() {
+  std::printf("-- motor filter parameters\n");
+  fresh_engine();
+  qe::set_source_rate(qe::kRate48kHz);
+  check(!qe::set_param("lpfHz", 3999.f), "lpf 3999 refused");
+  check(!qe::set_param("lpfHz", 16801.f), "lpf 16801 refused at 48 kHz");
+  check(qe::set_param("lpfHz", 16800.f), "lpf 16800 ok at 48 kHz");
+  check(qe::set_param_ex("lpfHz", NAN) == DSP_QUARTZ_PARAM_OUT_OF_RANGE,
+        "lpf NaN out of range");
+  check(!qe::set_param("notchHz", 449.f), "notch 449 refused");
+  check(!qe::set_param("notchHz", 21601.f), "notch 21601 refused at 48 kHz");
+  check(qe::set_param("notchHz", 21500.f), "notch 21500 ok at 48 kHz");
+  check(!qe::set_param("notchQ", 4.9f) && !qe::set_param("notch_q", 50.1f),
+        "Q outside 5..50 refused");
+  check(qe::set_param("notchQ", 30.f), "Q 30 ok");
+  float v = 0.f;
+  check(qe::get_param("notchHz", &v) && v == 21500.f, "notch reads back");
+  check(qe::get_param("notch_q", &v) && v == 30.f, "Q reads back");
+
+  // An override out of range after a rate change falls back.
+  qe::set_source_rate(qe::kRate24kHz);
+  auto q = snap();
+  check(q.lpf_hz == 0.f, "lpf 16800 at 24 kHz: falls back to 0");
+  check(q.notch_hz == 0.f, "notch 21500 at 24 kHz: off");
+  check(!qe::set_param("lpfHz", 8401.f) && qe::set_param("lpfHz", 8400.f),
+        "24 kHz lpf limit 8400");
+  qe::set_source_rate(qe::kRate48kHz);
+  check(snap().lpf_hz == 8400.f && snap().notch_hz == 21500.f,
+        "overrides return at 48 kHz");
+
+  // Changes restart a motor measurement; filter_on only in motor mode.
+  fresh_engine();
+  check(!snap().filter_on, "mechanical: filter off");
+  check(qe::set_mode(DSP_QUARTZ_MODE_MOTOR), "set motor");
+  check(snap().filter_on, "motor: filter on");
+  feed("ind_pulses_1mV.wav");
+  check(snap().motor.pulses == 3u, "measuring");
+  check(qe::set_param("notchHz", 2500.f), "notch on");
+  check(snap().motor.pulses == 0u, "notch change restarts");
+  feed("ind_pulses_1mV.wav");
+  check(qe::set_param("notchQ", 10.f), "Q change");
+  check(snap().motor.pulses == 0u, "Q change restarts with the notch on");
+  check(qe::set_mode(DSP_QUARTZ_MODE_LCD), "lcd");
+  check(!snap().filter_on, "lcd: filter off");
+  check(qe::set_mode(DSP_QUARTZ_MODE_FORK), "fork");
+  check(!snap().filter_on, "fork: filter off");
+  check(qe::set_mode(DSP_QUARTZ_MODE_MECHANICAL), "mechanical");
+  check(!snap().filter_on, "mechanical again: filter off");
+  check(qe::set_mode(DSP_QUARTZ_MODE_MOTOR), "motor");
+  qe::set_analysis(false);
+  check(!snap().filter_on, "analysis off: filter off");
+  qe::set_analysis(true);
+}
+
 /** Mechanical idle, timebase / rate gating, timing hook. */
 void test_gating() {
   std::printf("-- gating\n");
@@ -283,13 +407,16 @@ void test_gating() {
   check(std::strlen(q.reason) > 0u, "waitTimebase has a reason");
 
   qe::set_timebase(true);
-  qe::set_source_rate(24000u);
+  qe::set_source_rate(32000u);
   feed("ind_pulses_1mV.wav");
   q = snap();
   check(q.state == DSP_QUARTZ_STATE_UNSUPPORTED_RATE, "unsupportedRate");
-  check(q.motor.pulses == 0u, "nothing measured at 24 kHz");
+  check(q.motor.pulses == 0u, "nothing measured at 32 kHz");
+  check(qe::supported_rate(48000u) && qe::supported_rate(24000u) &&
+            !qe::supported_rate(32000u) && !qe::supported_rate(96000u),
+        "48 and 24 kHz supported");
 
-  qe::set_source_rate(qe::kRateHz);
+  qe::set_source_rate(g_rate);
   q = snap();
   check(q.state == DSP_QUARTZ_STATE_ACQUIRING, "acquiring once ungated");
   check(std::strcmp(q.reason, "waiting for audio stream") == 0,
@@ -308,7 +435,7 @@ void test_gating() {
   feed("ind_pulses_1mV.wav");
   qe::set_timebase(true); // same value: no-op
   check(snap().motor.pulses == 3u, "same timebase is a no-op");
-  qe::set_source_rate(qe::kRateHz); // same value: no-op
+  qe::set_source_rate(g_rate); // same value: no-op
   check(snap().motor.pulses == 3u, "same rate is a no-op");
   qe::reset_stream();
   check(snap().motor.pulses == 0u, "stream reset restarts");
@@ -373,7 +500,10 @@ void test_routing_and_restarts() {
   g_index += kBlock;
   feed_silence(1);
   auto q = snap();
-  check(q.motor.pulses == 0u && q.elapsed_s < 0.01f, "index gap restarts");
+  check(q.motor.pulses == 0u &&
+            q.elapsed_s <= 1.001f * static_cast<float>(kBlock) /
+                               static_cast<float>(g_rate),
+        "index gap restarts");
 
   feed("ind_pulses_1mV.wav");
   qe::notify_sample_loss();
@@ -441,7 +571,7 @@ void test_hints_and_pulses() {
   for (uint32_t i = 0; i < n; i++) {
     order = order && p[i].sequence == n - 1u - i;
     order = order && (i == 0u || p[i].t_s < p[i - 1u].t_s);
-    snr = snr && p[i].snr > qe::kWeakSnr && p[i].peak > 0.f;
+    snr = snr && p[i].snr > qe::weak_snr(g_rate) && p[i].peak > 0.f;
     alt = alt && (i == 0u || p[i].polarity == -p[i - 1u].polarity);
   }
   check(order, "newest first, timestamps decreasing");
@@ -635,9 +765,9 @@ void test_measurement_id() {
   bumped(1u, "timebase change bumps");
   qe::set_timebase(true);
   bumped(1u, "timebase change bumps again");
-  qe::set_source_rate(24000u);
+  qe::set_source_rate(32000u);
   bumped(1u, "rate change bumps");
-  qe::set_source_rate(qe::kRateHz);
+  qe::set_source_rate(g_rate);
   bumped(1u, "rate change bumps again");
   qe::reset_stream();
   bumped(1u, "stream reset bumps");
@@ -651,6 +781,304 @@ void test_measurement_id() {
   g_index += kBlock;
   feed_silence(1);
   bumped(1u, "index gap bumps");
+}
+
+/**
+ * Streams a synthetic 1 Hz motor train through process(): 5 ms rectangles of
+ * alternating polarity with a one-sample linear leading edge at the true
+ * fractional onset (watch +2 s/d), on near-Gaussian noise of sigma ~1000
+ * codes, optionally with the bench's interference: negative 0.25 ms spikes
+ * every 0.4 s from 0.17 s, independent of the watch, peaking at 10, 14, 18
+ * and 21 sigma in turn.
+ *
+ * @param seconds Signal length.
+ * @param amp Pulse amplitude (codes) before @p drop_at_s.
+ * @param amp_after Pulse amplitude from @p drop_at_s on.
+ * @param drop_at_s When the amplitude changes (s); past the end = never.
+ * @param spikes Add the 2.5 Hz spike train.
+ * @param spike_t0_s First spike (s); 0.48 puts one 20 ms before every
+ *        other pulse (pulses start at 0.5 s).
+ * @param lead_lobe Start each pulse like the bench watch: a lobe of the
+ *        opposite polarity at 0.12 x amplitude for 0.34 ms, then the main
+ *        lobe.
+ */
+void feed_train(double seconds, double amp, double amp_after,
+                double drop_at_s, bool spikes, double spike_t0_s = 0.17,
+                bool lead_lobe = false) {
+  constexpr double kFs = 48000.0;
+  constexpr double kRate = 2.0; // s/d
+  const double period = kFs / (1.0 + kRate / quartz::kSecondsPerDay);
+  const double t0 = 0.5 * kFs;
+  const auto width = static_cast<uint64_t>(0.005 * kFs);
+  const auto spike_w = static_cast<uint64_t>(0.00025 * kFs);
+  constexpr std::array<double, 4> kSpikeSigma = {10.0, 14.0, 18.0, 21.0};
+  const auto total = static_cast<uint64_t>(seconds * kFs);
+  uint32_t rng = 777u;
+  auto noise = [&rng]() {
+    double v = 0.0;
+    for (int k = 0; k < 4; k++) {
+      rng = rng * 1664525u + 1013904223u;
+      v += static_cast<double>(rng >> 8) / 16777216.0 - 0.5;
+    }
+    return v * 1732.0;
+  };
+  std::array<int32_t, kBlock> l{};
+  std::array<int32_t, kBlock> r{};
+  const uint64_t base = g_index;
+  for (uint64_t i0 = 0; i0 < total; i0 += kBlock) {
+    for (std::size_t j = 0; j < kBlock; j++) {
+      const auto i = static_cast<double>(i0 + j);
+      double x = noise();
+      const double k = std::floor((i - t0) / period);
+      if (k >= 0.0) {
+        double d = i - (t0 + k * period);
+        const double a = i < drop_at_s * kFs ? amp : amp_after;
+        const double pol = (static_cast<uint64_t>(k) % 2u) == 0u ? 1.0 : -1.0;
+        if (lead_lobe) {
+          // Above threshold right up to the main lobe (no quiet sample in
+          // between, as often on the bench), so only the lead-lobe search
+          // can find the main lobe, not the detector restart.
+          const double lead_w = 0.00034 * kFs;
+          if (d > 0.0 && d < lead_w) {
+            x -= pol * 0.12 * a;
+          }
+          d -= 0.00034 * kFs; // the main lobe starts 0.34 ms later
+        }
+        if (d > 0.0 && d < static_cast<double>(width)) {
+          x += pol * a * std::min(d, 1.0);
+        }
+      }
+      if (spikes) {
+        const double s0 = spike_t0_s * kFs;
+        const double sp = 0.4 * kFs;
+        const double ks = std::floor((i - s0) / sp);
+        if (ks >= 0.0 && i - (s0 + ks * sp) < static_cast<double>(spike_w)) {
+          x -= 1000.0 * kSpikeSigma[static_cast<std::size_t>(ks) % 4u];
+        }
+      }
+      l[j] = static_cast<int32_t>(std::lround(x));
+    }
+    qe::process(l.data(), r.data(), kBlock, base + i0);
+  }
+  g_index = base + ((total + kBlock - 1u) / kBlock) * kBlock;
+}
+
+/**
+ * The pulse gate on the bench case: a strong 1 Hz train (SNR ~200) with
+ * the 2.5 Hz spike train at 10-21 sigma. With the default gate every spike
+ * is dropped (including those before the first pulse, by the warm-up) and
+ * the rate is right; with the gate off the spikes reach the fit as
+ * inhibition jumps (negative control). A train that drops to 1/7 of its
+ * amplitude is accepted again after kGateResetRejects drops.
+ */
+void test_pulse_gate() {
+  std::printf("-- pulse gate\n");
+  float v = 0.f;
+  fresh_engine();
+  check(qe::get_param("pulseGate", &v) && v == 0.25f, "default gate 0.25");
+  check(!qe::set_param("pulseGate", 0.04f) && !qe::set_param("pulse_gate", 0.91f),
+        "gate outside 0.05..0.9 refused");
+  check(qe::set_param("pulseGate", 0.f) && qe::set_param("pulseGate", 0.25f),
+        "gate 0 (off) and 0.25 accepted");
+
+  qe::set_source_rate(qe::kRate48kHz);
+  check(qe::set_mode(DSP_QUARTZ_MODE_MOTOR), "set motor");
+  feed_train(30.0, 200000.0, 200000.0, 1e9, true);
+  auto q = snap();
+  std::printf("     gate 0.25: pulses %u gated %u events %u rate %+.4f step %.0f "
+              "resid %.2f us\n",
+              q.motor.pulses, q.motor.gated_pulses, q.motor.events,
+              static_cast<double>(q.rate_s_day),
+              static_cast<double>(q.motor.step_s),
+              static_cast<double>(q.motor.residual_rms_us));
+  const float clean_resid = q.motor.residual_rms_us;
+  check(q.motor.pulses == 30u, "gate: 30 real pulses kept");
+  check(q.motor.gated_pulses >= 60u, "gate: the spikes are dropped");
+  check(q.motor.events == 0u, "gate: no false inhibition events");
+  check(q.motor.step_s == 1.f, "gate: step 1 s");
+  check_near(q.rate_s_day, 2.0, 0.05, "gate: rate with spikes");
+  check(q.pulse_gate == 0.25f, "snapshot reports the gate");
+  check(!q.motor.second_lobe, "single-lobe pulses: reference peak");
+
+  // A spike 20 ms before every other pulse: its group must not swallow the
+  // pulse (detector restart on a much stronger burst).
+  fresh_engine();
+  qe::set_source_rate(qe::kRate48kHz);
+  check(qe::set_mode(DSP_QUARTZ_MODE_MOTOR), "set motor");
+  feed_train(30.0, 200000.0, 200000.0, 1e9, true, 0.48);
+  q = snap();
+  std::printf("     spike before pulse: pulses %u gated %u events %u rate %+.4f\n",
+              q.motor.pulses, q.motor.gated_pulses, q.motor.events,
+              static_cast<double>(q.rate_s_day));
+  check(q.motor.pulses == 30u, "spike before pulse: no pulse lost");
+  check(q.motor.events == 0u, "spike before pulse: no false events");
+  check_near(q.rate_s_day, 2.0, 0.05, "spike before pulse: rate");
+
+  // The bench case: a spike 0.3 ms before every other pulse, inside the
+  // pulse's own peak window. Its timing must not be taken from the spike.
+  fresh_engine();
+  qe::set_source_rate(qe::kRate48kHz);
+  check(qe::set_mode(DSP_QUARTZ_MODE_MOTOR), "set motor");
+  feed_train(30.0, 200000.0, 200000.0, 1e9, true, 0.4997);
+  q = snap();
+  std::printf("     spike 0.3 ms before: pulses %u gated %u events %u resid "
+              "%.2f us rate %+.4f\n",
+              q.motor.pulses, q.motor.gated_pulses, q.motor.events,
+              static_cast<double>(q.motor.residual_rms_us),
+              static_cast<double>(q.rate_s_day));
+  check(q.motor.pulses == 30u && q.motor.events == 0u,
+        "spike 0.3 ms before: every pulse, no false events");
+  // The spike's tail sits in the first samples of the xcorr segment of
+  // every other pulse (always the same polarity, so the fit's polarity
+  // offset absorbs most of it); allow 1 µs over the spike-free residual.
+  check(q.motor.residual_rms_us < clean_resid + 1.f,
+        "spike 0.3 ms before: timing within 1 us of the clean run");
+  check_near(q.rate_s_day, 2.0, 0.05, "spike 0.3 ms before: rate");
+
+  // Drive pulses with a small opposite lobe 0.34 ms before the main one
+  // (the bench watch), with the engine defaults and the bench's spikes: the
+  // main lobe is timed, so the polarity alternates and no false events
+  // appear. (test_quartz_units isolates first-lobe timing with the gate
+  // off; here the gate's detector restart may also rescue a pulse.)
+  fresh_engine();
+  qe::set_source_rate(qe::kRate48kHz);
+  check(qe::set_mode(DSP_QUARTZ_MODE_MOTOR), "set motor");
+  feed_train(30.0, 200000.0, 200000.0, 1e9, true, 0.4997, true);
+  q = snap();
+  std::array<dsp_quartz_pulse_t, 8> pl{};
+  const uint32_t np = qe::copy_pulses(pl.data(), 8u);
+  bool alt = np > 1u;
+  for (uint32_t i = 1; i < np; i++) {
+    alt = alt && pl[i].polarity == -pl[i - 1u].polarity;
+  }
+  std::printf("     lead lobe: pulses %u events %u resid %.2f us rate %+.4f "
+              "alternating %d\n",
+              q.motor.pulses, q.motor.events,
+              static_cast<double>(q.motor.residual_rms_us),
+              static_cast<double>(q.rate_s_day), alt);
+  check(q.motor.pulses == 30u && q.motor.events == 0u && alt,
+        "lead lobe: every pulse on its main lobe");
+  check_near(q.rate_s_day, 2.0, 0.05, "lead lobe: rate");
+
+  fresh_engine();
+  qe::set_source_rate(qe::kRate48kHz);
+  check(qe::set_param("pulseGate", 0.f), "gate off");
+  check(qe::set_mode(DSP_QUARTZ_MODE_MOTOR), "set motor");
+  feed_train(30.0, 200000.0, 200000.0, 1e9, true);
+  q = snap();
+  std::printf("     gate off : pulses %u gated %u events %u rate %+.4f state %s\n",
+              q.motor.pulses, q.motor.gated_pulses, q.motor.events,
+              static_cast<double>(q.rate_s_day), qe::state_name(q.state));
+  check(q.motor.gated_pulses == 0u,
+        "gate off: nothing dropped (negative control)");
+  check(q.motor.events > 0u || std::fabs(q.rate_s_day - 2.0f) > 0.05f,
+        "gate off: the spikes spoil the result (negative control)");
+
+  // Weaker signal: 10 s at 200k, then 1/7 of that. The first
+  // kGateResetRejects weak pulses are dropped, then they are the reference.
+  fresh_engine();
+  qe::set_source_rate(qe::kRate48kHz);
+  check(qe::set_mode(DSP_QUARTZ_MODE_MOTOR), "set motor");
+  feed_train(40.0, 200000.0, 200000.0 / 7.0, 10.0, false);
+  q = snap();
+  std::printf("     weaker   : pulses %u gated %u events %u rate %+.4f\n",
+              q.motor.pulses, q.motor.gated_pulses, q.motor.events,
+              static_cast<double>(q.rate_s_day));
+  check(q.motor.gated_pulses ==
+            static_cast<uint32_t>(quartz::MotorTiming::kGateResetRejects),
+        "weaker: exactly kGateResetRejects pulses dropped");
+  check(q.motor.pulses == 40u - quartz::MotorTiming::kGateResetRejects,
+        "weaker: the rest accepted");
+  check_near(q.rate_s_day, 2.0, 0.05, "weaker: rate across the gap");
+}
+
+/**
+ * Run modes on the 60 s inhibition vector (two events after ~2 min of a
+ * 60 s period... the vector is 130 s): single freezes, repeat keeps the
+ * result as last and starts the next measurement, continuous never stops.
+ * A timed 10 s gate on the 31 s no-inhibition vector gives three repeat
+ * results.
+ */
+void test_run_modes() {
+  std::printf("-- run modes\n");
+  fresh_engine();
+  float v = -1.f;
+  qe::init(qe::Hooks{});
+  check(qe::get_param("runMode", &v) && v == 1.f, "default run mode repeat");
+  check(std::strcmp(qe::run_mode_name(DSP_QUARTZ_RUN_CONTINUOUS),
+                    "continuous") == 0 &&
+            qe::run_mode_from_name("REPEAT") == DSP_QUARTZ_RUN_REPEAT &&
+            qe::run_mode_from_name("x") == DSP_QUARTZ_RUN_COUNT,
+        "run mode names");
+  check(!qe::set_param("runMode", 3.f) && !qe::set_param("run_mode", 0.5f),
+        "run mode out of range refused");
+
+  // Repeat with a 10 s gate on 31 s of 1 Hz pulses: 3 complete results.
+  fresh_engine();
+  check(qe::set_param("runMode", 1.f), "repeat");
+  check(qe::set_mode(DSP_QUARTZ_MODE_MOTOR), "set motor");
+  check(qe::set_param("gate", 10.f), "gate 10");
+  auto q = snap();
+  check(!q.headline_from_last && !q.last.valid, "no last result yet");
+  feed("ind_rate_no_inhibition.wav");
+  q = snap();
+  std::printf("     repeat 10 s: completed %u last id %u rate %+.4f "
+              "elapsed %.1f state %s\n",
+              q.completed_runs, q.last.measurement_id,
+              static_cast<double>(q.last.rate_s_day),
+              static_cast<double>(q.last.elapsed_s), qe::state_name(q.state));
+  check(q.completed_runs == 3u, "repeat: three 10 s results in 31 s");
+  check(q.last.valid && q.last.rate_valid && q.last.elapsed_s == 10.f,
+        "repeat: last result is a full 10 s gate");
+  check(q.state != DSP_QUARTZ_STATE_DONE, "repeat: never stays done");
+  check(q.headline_from_last && q.rate_valid &&
+            q.rate_s_day == q.last.rate_s_day,
+        "repeat: headline is the last complete result");
+  check_near(q.last.rate_s_day, -0.432, 0.05, "repeat: 10 s rate");
+  check(q.measurement_id > q.last.measurement_id,
+        "repeat: a new measurement is running");
+  check(std::strcmp(q.last.reason, "gate reached") == 0, "repeat: reason");
+
+  // A setting change clears the last result; sample loss keeps it.
+  qe::notify_sample_loss();
+  check(snap().last.valid, "sample loss keeps the last result");
+  check(qe::set_param("kSigma", 9.f), "kSigma change");
+  check(!snap().last.valid && snap().completed_runs == 0u,
+        "a setting change clears the last result");
+
+  // Repeat with the default gate (until two events) on the 60 s vector.
+  fresh_engine();
+  check(qe::set_param("runMode", 1.f), "repeat");
+  check(qe::set_mode(DSP_QUARTZ_MODE_MOTOR), "set motor");
+  feed("ind_inhibition_60s.wav");
+  q = snap();
+  std::printf("     repeat auto: completed %u last rate %+.4f period %.0f\n",
+              q.completed_runs, static_cast<double>(q.last.rate_s_day),
+              static_cast<double>(q.last.inhibition_period_s));
+  check(q.completed_runs >= 1u && q.last.inhibition_period_s == 60.f,
+        "repeat auto: a corrected result with the 60 s period");
+  check_near(q.last.rate_s_day, 0.200005, 0.02, "repeat auto: corrected rate");
+
+  // Continuous: the gate is ignored.
+  fresh_engine();
+  check(qe::set_param("runMode", 2.f), "continuous");
+  check(qe::set_mode(DSP_QUARTZ_MODE_MOTOR), "set motor");
+  check(qe::set_param("gate", 10.f), "gate 10 (ignored)");
+  feed("ind_rate_no_inhibition.wav");
+  q = snap();
+  check(q.state == DSP_QUARTZ_STATE_MEASURING && q.motor.pulses == 31u &&
+            q.completed_runs == 0u && !q.headline_from_last,
+        "continuous: one measurement over all 31 pulses");
+  check_near(q.rate_s_day, -0.432, 0.01, "continuous: rate");
+
+  // Single (today's behaviour): frozen at the gate.
+  fresh_engine();
+  check(qe::set_mode(DSP_QUARTZ_MODE_MOTOR), "set motor");
+  check(qe::set_param("gate", 10.f), "gate 10");
+  feed("ind_rate_no_inhibition.wav");
+  q = snap();
+  check(q.state == DSP_QUARTZ_STATE_DONE && q.completed_runs == 0u,
+        "single: done at the gate");
 }
 
 /** Real µs clock for the host timing measurement. */
@@ -689,7 +1117,7 @@ void test_long_train() {
   h.now_us = real_now_us;
   h.block_timed = real_block_timed;
   qe::init(h);
-  qe::set_source_rate(qe::kRateHz);
+  qe::set_source_rate(qe::kRate48kHz); // synthetic train, built at 48 kHz
   qe::set_timebase(true);
   check(qe::set_mode(DSP_QUARTZ_MODE_MOTOR), "set motor");
 
@@ -768,7 +1196,24 @@ void test_long_train() {
 
 int main(int argc, char **argv) {
   g_dir = argc > 1 ? argv[1] : "docs/handoff/vectors";
+  {
+    // The vector set's rate (48 kHz originals or the 24 kHz resampled set).
+    wav24::Reader r;
+    std::string err;
+    if (!r.open(g_dir + "/ind_pulses_1mV.wav", err) ||
+        !qe::supported_rate(r.rate())) {
+      std::printf("FAIL: cannot read a supported rate from %s: %s\n",
+                  g_dir.c_str(), err.c_str());
+      return 1;
+    }
+    g_rate = r.rate();
+    std::printf("vector rate %u Hz\n", g_rate);
+  }
   test_names_and_params();
+  test_ts_default();
+  test_filter_params();
+  test_pulse_gate();
+  test_run_modes();
   test_gating();
   test_analysis_off();
   test_routing_and_restarts();

@@ -24,8 +24,8 @@ These apply to every front end.
 
 **Requirements.** Quartz timing exists only on the PCM1808 builds
 (`pico2_pcm1808`, `kiwi_pcm1808`). It measures only once the capture rate is
-verified and is exactly 48 kHz. Until then the state is `waitTimebase` or
-`unsupportedRate`. On other builds the mode stays `mechanical` and every setter
+verified and is exactly 48 kHz or 24 kHz. Until then the state is `waitTimebase`
+or `unsupportedRate`. See **Capture rate** below for what 24 kHz costs. On other builds the mode stays `mechanical` and every setter
 is refused.
 
 **Rates.** These are given in seconds per day, positive when the watch gains.
@@ -91,6 +91,32 @@ legitimately differ (handoff §8).
 | JP1 | LEFT (inductive coil): motor, fork | Bridged (×11) | Suits 20–1000 µV pulses but clips at about 1.4 mV EMF. Open it (×1) when the status says "signal clipping: open JP1". |
 | JP2 | RIGHT (capacitive electrode): LCD | Open (×1) | Keep it open for LCD. When bridged, it clips above about 0.33 pF of LCD coupling. |
 
+**Capture rate.** The PCM1808 runs at 48 kHz when strapped for 256 fs (MD1 = MD0 = H), as the board is. A codec strapped for 512 fs runs at 24 kHz (see [PCM1808_WIRING_AND_CLOCKS.md](PCM1808_WIRING_AND_CLOCKS.md)). The engine measures at either rate. 48 kHz is the reference: the handoff §9 limits hold with either timestamp method. At 24 kHz the same vectors, resampled (`scripts/decimate_vectors.py`, run by `tests/build_quartz_tests.sh`), give:
+
+| Mode | At 24 kHz |
+|---|---|
+| `lcd`, `fork` | Unchanged; the signals are far below the 12 kHz Nyquist limit |
+| `motor`, `xcorr` | Rates within the §9 tolerances. Per-pulse jitter is about 2–3× higher: 0.65 µs at 100 µV (§9 limit 0.5; 1.0 at 24 kHz), 2.3 µs at 30 µV |
+| `motor`, `threshold` | Fails §9 on the weak and 20 s-step vectors: jitter 2.5–3× higher, step-20s rate off by 0.015 s/d |
+
+So the default `tsMethod` is `xcorr` at 24 kHz, and at 48 kHz too while the motor low-pass is on (below); `threshold` is the default only at 48 kHz with `lpfHz` 0. Setting a different method overrides it at either rate. The weak-signal hint is set at about 35 µV at 24 kHz (peak SNR 19.5), where xcorr jitter passes 2 µs; at 48 kHz it is about 30 µV (SNR 16).
+
+**Motor front-end filter.** In `motor` mode the LEFT codes pass a 400 Hz 4th-order Butterworth high-pass, an 8th-order Butterworth low-pass (`lpfHz`, default 15 kHz at 48 kHz, off at 24 kHz) and an optional notch (`notchHz`, `notchQ`) before pulse detection. It is on only in motor mode (`getQuartz.filter.on`); in `mechanical` mode the quartz engine is idle and the mechanical graph and USB stream never pass through it, and `lcd` / `fork` keep their own high-passes. The low-pass keeps a 26.5 kHz switch-mode interferer, which folds to 21.5 kHz at 48 kHz (−97 dB there), from raising the noise sigma and the threshold: on the §9 vectors with that tone at 20 or 200 noise sigmas every criterion passes with the filter and 8 of 9 vectors fail without it. Behind the low-pass the threshold timestamp loses precision (20 µV jitter 4.4 µs, limit 4.0), so the default `tsMethod` is `xcorr` whenever `lpfHz` > 0. The notch is for an interferer inside the pulse band; detection waits max(50 ms, 10·Q/(π·f)) for it to settle. Cost at 48 kHz: about 130 µs per 5 ms block for the low-pass, 15 µs for the notch. Design and tests: [Quartz pickup signal filter — DSP spec.md](<Quartz pickup signal filter — DSP spec.md>), `tests/build_quartz_tests.sh` (`scripts/interference_vectors.py`).
+
+**Motor pulse gate.** A stepper's drive pulses all have nearly the same peak, so a detected pulse far smaller than the typical one is interference. On the bench a 2.5 Hz train of small negative spikes (8–21 σ, beside drive pulses at 150–225 σ) reached the fit as false inhibition jumps (rates of thousands of s/d). The gate (`pulseGate`, default 0.25, 0 = off) drops a pulse whose peak is below 0.25 × the median of the last 8 kept peaks; `getQuartz.motor.gatedPulses` counts the drops. The first 2.5 s of pulses are held so a spike before the first real pulse cannot set the reference, then released one per 5 ms (the first pulse appears up to 2.5 s later). A pulse 4× stronger than the reference resets it (watch moved closer); 8 drops in a row make the dropped peaks the reference (moved away). With the gate on, the detector also restarts a pulse group when a burst inside it is 4× stronger than the group's peak (2× when the burst follows at least 2 ms of quiet), so a spike just before a drive pulse cannot swallow it. A restart is only allowed while the group so far is brief (at most 2 ms): a drive pulse rings for 3 ms or more, so its own turn-off spike (on an older bench watch 3.5× its start, 7.8 ms in) can never take over the timing.
+
+**Step grid.** The amplitude gate cannot stop interference that is a third of a drive pulse's height. On the bench a 5 Hz source on its own clock (another device; 73 ppm off the stand) put bursts every 0.2 s, some 19 ms before a drive pulse; they reached the fit as rates of +300 000 s/d and false inhibition events on a watch without inhibition. With the gate on, pulses must also land on the step grid. For the first pulses the grid is learnt: candidates are timed and held (not yet in the fit), the strongest is the anchor, slots lie a whole number of 0.5 s from it (±25 ms) and each keeps its strongest candidate. When three slots that signal time has passed lie on one allowed step, their pulses enter the fit in order (nothing is lost; a 3-pulse record gives 3 pulses). After that a pulse must lie a whole number of periods after the previous grid pulse, ±3 ms; others count in `gatedPulses`. If no pulse lands on the grid for 6 steps (10 s at least) while pulses keep arriving, the measurement restarts (watch moved or swapped), keeping the last complete result.
+
+**Polarity-aware jump test.** When the two drive polarities are timed at different points of the pulse (on the bench up to ~40 µs apart), intervals alternate long and short, and the reference's single median lands on whichever kind is more numerous, so false inhibition events came and went with the pulse count. When both transitions (+ to − and − to +) are each at least a quarter of the intervals and their medians differ by at least 10 µs (2 × 5 µs, a quarter of the 20 µs jump threshold), the jump test predicts each interval from both medians. Otherwise it is the reference's test, unchanged.
+
+**Run modes.** `runMode` (default `repeat`) sets what a motor measurement does at its gate (`gateS`: 0 = until two inhibition events, or 3–960 s). `single` freezes the result (state `done`) until a restart. `repeat` keeps the result as `getQuartz.last`, counts it in `completedRuns`, and starts the next measurement at once; the headline (`rateSDay`, `headline: "last"`) and the OLED show the last complete result while elapsed time counts the running one. `continuous` ignores the gate: one measurement keeps refining. A mode change, a setting change, a stream reset or an explicit restart clears `last`; sample loss keeps it. LCD and fork have no gate and always run. CLI: `quartz run [single|repeat|continuous]`.
+
+**Lobe selection.** The reference times the largest sample within 0.3 ms of a pulse's onset, which assumes the drive pulse's leading spike comes first. The bench watch's drive pulse has three lobes of alternating sign (±1.45 M at 0.07 ms, ∓2.5 M at 0.31–0.35 ms, ±1.6 M at 0.55 ms), so that window ended on the second lobe's edge and the pick flipped between lobes from pulse to pulse: wrong polarity, ~0.3 ms early, false inhibition events (1 run in 3 in `repeat`). Each measurement now decides once, at the end of the 2.5 s gate warm-up: when the held pulses' median second/first lobe peak ratio is at least 1.5 every pulse is timed on the second lobe (`getQuartz.motor.secondLobe`), otherwise on the reference peak. The bench watch's median is ~1.7; the handoff vectors' median is below 0.65 (chop turn-off spikes reach 1.37 on single pulses, which is why no per-pulse rule works). Needs the pulse gate (reference timing with `pulseGate` 0). Verified on the watch: 9 consecutive `repeat` runs over 3 min all gave the 10 s period, +0.20 to +0.26 s/d corrected.
+
+**xcorr cost.** xcorr runs in single precision on the M33 (its FPU has no double): direct m-point DFTs instead of zero-padded 512-point FFTs, the integer-lag correlation in the time domain, and a hierarchical 1/8 then 1/64-sample peak search, in RAM. One timestamp costs about 0.27 ms; building the template costs 1.2, 1.9, 2.5 and 3.4 ms on pulses 1–4 (it was 5–16.5 ms, longer than a 5 ms capture block, so every pulse lost a block and restarted the measurement). Results are unchanged on the §9 vectors.
+
+**LEFT pickup MUX.** LEFT is switched between the mechanical pickup and the inductive coil by a MUX on GP22 (LOW = mechanical). Selecting a mode switches it before the measurement restarts: `motor` and `fork` select the coil, and `mechanical` and `lcd` select the mechanical pickup. There is no separate setting.
+
 **Hints.**
 
 - "weak signal: reposition the watch" appears when the median pulse SNR is below
@@ -129,7 +155,7 @@ a build without PCM1808, every parameter command prints
 `CLI: ERR quartz timing needs the PCM1808 source (this build: ADC)`.
 
 Parameters and the mode are not saved (only the device mode and the timebase are persisted): the board always boots in `mechanical`
-with gate `auto`, fork 360 Hz, `threshold` timestamps and kSigma 8. A set that
+with gate `auto`, fork 360 Hz, `xcorr` timestamps (the default behind the low-pass), kSigma 8, `lpfHz` 15000 at 48 kHz (0 at 24 kHz) and the notch off (Q 20). A set that
 changes a parameter of the active mode restarts the measurement, and the reply
 says so.
 
@@ -316,10 +342,11 @@ CLI: ERR kSigma outOfRange - usage: quartz ksigma <4..20>
 CLI: ERR bad tsMethod value 'fast' - usage: quartz ts [threshold|xcorr]
 ```
 
-- `threshold` (the default) times the interpolated 50 % crossing of the leading
-  spike.
-- `xcorr` cross-correlates each pulse with a template that is fixed after the
-  first 4 pulses. This gives a lower error at high SNR. Its `t_s` values carry a
+- `threshold` times the interpolated 50 % crossing of the leading spike. It is
+  the default only at 48 kHz with `lpfHz` 0; behind the low-pass or at 24 kHz
+  the edge is slower and `xcorr` is the default.
+- `xcorr` (the default) cross-correlates each pulse with a template that is
+  fixed after the first 4 pulses. This gives a lower error at high SNR. Its `t_s` values carry a
   constant offset, which cancels in rates.
 - `ksigma` is the detection threshold in noise sigmas after the 400 Hz
   high-pass. Lower it for weak pulses and raise it if noise produces false
@@ -400,7 +427,7 @@ protocol version stays 1.
 | Message | What it does | CLI equivalent |
 |---|---|---|
 | `hello` → `caps.quartz`, `quartzHzMax`, `quartzPulsesMax` | `quartz` is `false` on builds without PCM1808 | — |
-| `getState` → `quartz {mode, gateS, forkHz, tsMethod, kSigma}` | Current settings; present only when `caps.quartz` | `quartz mode/gate/fork/ts/ksigma` (show) |
+| `getState` → `quartz {mode, gateS, forkHz, tsMethod, kSigma, lpfHz, notchHz, notchQ}` | Current settings; present only when `caps.quartz` | `quartz mode/gate/fork/ts/ksigma/lpf/notch/notchq` (show) |
 | `patchState` `{"quartz":{...}}` | Merge-patch the settings. `gateS: 0` = auto (until 2 events). `tsMethod` is `"threshold"` / `"xcorr"` (or 0 / 1). A bad value replies `badParam` naming the field | `quartz mode/gate/fork/ts/ksigma <v>` |
 | `getQuartz` | Full snapshot: state, reason, headline `rateSDay`, calibration, and the `motor` / `lcd` / `fork` object of the active mode (the other two are `null`) | `quartz status` |
 | `getQuartzPulses` `{max}` | Up to 8 recent motor pulses, newest first | `quartz pulses` (up to 16, oldest first) |

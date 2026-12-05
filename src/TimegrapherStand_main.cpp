@@ -26,6 +26,7 @@
 #include "flash_store.h"
 #include "hid_control.h"
 #include "perf_timing.h"
+#include "pickup_mux.h"
 #include "power_control.h"
 #include "serial_cli.h"
 #include "timebase.h"
@@ -52,7 +53,7 @@ static void led_set(bool on) { digitalWrite(STATUS_LED_GPIO, on ? HIGH : LOW); }
 static void led_set(bool) {}
 #endif
 
-/** Display redraws at 2 Hz; publishing at 10 Hz keeps it current. */
+/** Publish at 10 Hz to keep the live USB audio meters current. */
 constexpr uint32_t kUiPublishMs = 100u;
 
 /**
@@ -85,6 +86,12 @@ static void publish_ui_snapshot(void) {
   ui_snapshot_t s{};
   s.streaming = usb_audio_streaming() || audio_source_capture_running();
   s.standalone = device_mode_get() == DEVICE_MODE_STANDALONE;
+  if (!s.standalone && s.streaming) {
+    dsp_metrics_t m{};
+    control_api_get_metrics(&m);
+    s.audio_in = {m.pre_peak, m.pre_rms};
+    s.audio_out = {m.post_peak, m.post_rms};
+  }
   s.timebase_ok = b.timebase_ok;
   s.locked = b.locked;
   s.vph = b.vph_nearest;
@@ -115,6 +122,20 @@ static void publish_ui_snapshot(void) {
   s.quartz.calibrated = q.calibrated;
   s.quartz.elapsed_s = q.elapsed_s;
   s.quartz.gate_s = q.gate_s;
+  /* Repeat run mode: the readout shows the last complete measurement (the
+   * headline already does); elapsed / gate keep showing the running one's
+   * progress, so the next result's arrival is visible. */
+  if (q.headline_from_last) {
+    s.quartz.raw_rate_s_day = q.last.rate_without_s_day;
+    s.quartz.raw_rate_valid = q.last.rate_valid;
+    s.quartz.inhibition_period_s = q.last.inhibition_period_s;
+    s.quartz.inhibition_period_valid = q.last.inhibition_period_s > 0.f;
+    s.quartz.inhibition = q.last.inhibition;
+    if (q.state == DSP_QUARTZ_STATE_ACQUIRING ||
+        q.state == DSP_QUARTZ_STATE_MEASURING) {
+      s.quartz.state = DSP_QUARTZ_STATE_MEASURING;
+    }
+  }
   /* Only the active mode's detail struct is filled, so these pick by mode. */
   if (q.mode == DSP_QUARTZ_MODE_LCD) {
     s.quartz.ref_hz = static_cast<float>(q.lcd.f0_hz);
@@ -162,6 +183,7 @@ void setup() {
   multicore_reset_core1();
 #endif
   power_control_init();
+  pickup_mux_init(); /* LEFT = mechanical pickup until a quartz mode needs the coil */
 
 #if STATUS_LED_CYW43
   /* pinMode(LED_BUILTIN) does nothing for a CYW43 pin; the LED worker is set

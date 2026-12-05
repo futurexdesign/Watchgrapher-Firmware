@@ -1,0 +1,55 @@
+;
+; PCM1808 I²S RX — ADC is BCK/LRCK master; RP2350 samples DOUT only.
+;
+; wait gpio immediates are board-specific (baked by scripts/gen_pcm1808_pio.py):
+;   Kiwi / legacy: BCK=GP2,  LRCK=GP3,  DOUT=GP4  (set as PIO in_base from C)
+;   Pico 2 PCB:    BCK=GP18, LRCK=GP20, DOUT=GP19 (set as PIO in_base from C)
+;
+; I²S: after each LRCK edge, skip one BCK period, then capture 31 bits MSB-first
+; on rising BCK and pad one zero bit. Autopush every 32 bits → DMA sees
+; [left_slot32, right_slot32, ...], the 24-bit sample in bits 31..8.
+;
+; In master mode the PCM1808 drives 64 BCK per frame, i.e. 32 per slot. The
+; delay bit plus 31 data bits are exactly those 32, so each half ends before
+; the next LRCK edge. Capturing 32 data bits (33 BCK) overran every slot: the
+; right half started one bit late (value x2, MSB lost) and the program missed
+; the next LRCK falling edge, dropping every other frame (48 kHz measured as
+; 24 kHz). tests/test_pcm1808_pio.py simulates this program on that stream.
+;
+
+.program pcm1808_i2s_rx
+
+.define public BCK_GPIO  18
+.define public LRCK_GPIO 20
+
+.wrap_target
+public entry_point:
+    ; Align to start of left (LRCK falling)
+    wait 1 gpio LRCK_GPIO
+    wait 0 gpio LRCK_GPIO
+    ; One-bit I²S delay
+    wait 0 gpio BCK_GPIO
+    wait 1 gpio BCK_GPIO
+
+    set x, 30
+left_bits:
+    wait 0 gpio BCK_GPIO
+    wait 1 gpio BCK_GPIO
+    in pins, 1
+    jmp x-- left_bits
+    in null, 1                ; pad bit 0; autopush the left slot
+
+    ; Start of right (LRCK rising) + one-bit delay
+    wait 1 gpio LRCK_GPIO
+    wait 0 gpio BCK_GPIO
+    wait 1 gpio BCK_GPIO
+
+    set x, 30
+right_bits:
+    wait 0 gpio BCK_GPIO
+    wait 1 gpio BCK_GPIO
+    in pins, 1
+    jmp x-- right_bits
+    in null, 1                ; pad bit 0; autopush the right slot
+.wrap
+

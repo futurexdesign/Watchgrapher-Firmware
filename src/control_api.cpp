@@ -16,6 +16,7 @@
 #include "dsp_blocks.h"
 #include "dsp_graph.h"
 #include "perf_timing.h"
+#include "pickup_mux.h"
 #include "quartz/quartz_engine.h"
 #include "timebase.h"
 
@@ -100,6 +101,9 @@ dsp_block_id_t control_api_block_from_name(const char *name) {
   }
   if (name_eq(name, "fft") || name_eq(name, "spec")) {
     return DSP_BLOCK_SPECTRUM;
+  }
+  if (name_eq(name, "dfilter")) {
+    return DSP_BLOCK_DETECT_FILTER;
   }
   return DSP_BLOCK_COUNT;
 }
@@ -240,6 +244,14 @@ control_api_quartz_ts_method_from_name(const char *name) {
   return quartz::engine::ts_method_from_name(name);
 }
 
+const char *control_api_quartz_run_mode_name(dsp_quartz_run_mode_t mode) {
+  return quartz::engine::run_mode_name(mode);
+}
+
+dsp_quartz_run_mode_t control_api_quartz_run_mode_from_name(const char *name) {
+  return quartz::engine::run_mode_from_name(name);
+}
+
 const char *
 control_api_quartz_param_result_name(dsp_quartz_param_result_t result) {
   return quartz::engine::param_result_name(result);
@@ -261,6 +273,13 @@ uint32_t control_api_copy_quartz_pulses(dsp_quartz_pulse_t *out,
 }
 
 bool control_api_set_quartz_mode(dsp_quartz_mode_t mode) {
+  if (static_cast<unsigned>(mode) >= DSP_QUARTZ_MODE_COUNT) {
+    return false;
+  }
+  /* Switch the LEFT pickup before the engine restarts, so the new
+   * measurement starts on the right input (only the switching transient
+   * lands in it). */
+  pickup_mux_select_for_mode(mode);
   return quartz::engine::set_mode(mode);
 }
 

@@ -15,6 +15,12 @@ constexpr dsp_param_info_t kEventParams[] = {
     {"threshold", "threshold", true},
     {"preroll_ms", "prerollMs", true},
     {"tail_ms", "tailMs", true},
+    /*
+     * Stage A gate: 0 = raw |x|, 1 = envelope (mean rectified 1.5 kHz
+     * high-pass, default; mains hum and rumble neither raise the threshold nor
+     * open windows).
+     */
+    {"detect_source", "detectSource", true},
 };
 constexpr dsp_param_info_t kBeatParams[] = {
     {"lift_angle", "liftAngle", true},
@@ -31,6 +37,11 @@ constexpr dsp_param_info_t kBeatParams[] = {
     {"timing_landmark", "timingLandmark", true},
     /* Seconds after a cut before samples enter the averages (0..60). */
     {"settle_s", "settleS", true},
+    /*
+     * Knock gate: a beat whose envelope energy exceeds this multiple of the
+     * running median of the accepted beats' energies is refused. 0 = off.
+     */
+    {"knock_ratio", "knockRatio", true},
 };
 constexpr dsp_param_info_t kGateParams[] = {
     {"floor_db", "floorDb", true},
@@ -38,6 +49,12 @@ constexpr dsp_param_info_t kGateParams[] = {
     {"release_ms", "releaseMs", true},
 };
 constexpr dsp_param_info_t kNotchParams[] = {{"hz", "hz", true}};
+constexpr dsp_param_info_t kDetectFilterParams[] = {
+    /* 0 (off), 50 or 60: own notch, never the process-path one. */
+    {"notch_hz", "notchHz", true},
+    /* 0 bypass, 1 wide, 2 medium, 3 narrow: own 65-tap FIR band-pass. */
+    {"preset", "preset", true},
+};
 constexpr dsp_param_info_t kAgcParams[] = {
     {"target", "target", true},
     {"tau_s", "tauS", true},
@@ -79,6 +96,8 @@ constexpr dsp_block_info_t kBlocks[] = {
      count_of(kPresetParams), DSP_GROUP_PROCESS, 3},
     {DSP_BLOCK_SPECTRUM, "spectrum", "spectrum", false, kSpectrumParams,
      count_of(kSpectrumParams), DSP_GROUP_ANALYSIS, 2},
+    {DSP_BLOCK_DETECT_FILTER, "detect_filter", "detectFilter", false,
+     kDetectFilterParams, count_of(kDetectFilterParams), DSP_GROUP_ANALYSIS, 1},
 };
 
 static_assert(sizeof(kBlocks) / sizeof(kBlocks[0]) == DSP_BLOCK_COUNT,
@@ -95,8 +114,10 @@ static_assert(ids_in_order(), "kBlocks must be ordered by dsp_block_id_t");
  * Pipeline graph. Derived from dsp_graph_process (dsp_graph.cpp):
  *
  *   analyze(buf)       -- taps the RAW input block, never modifies it:
- *     levelMeter(pre) -> spectrum -> noiseFloor
- *       -> eventDetect (tick_detect_block; reads noiseFloor)
+ *     levelMeter(pre), spectrum   -- read the raw block
+ *     detectFilter    -- a filtered copy (own notch + FIR; off = the raw block)
+ *       -> noiseFloor
+ *       -> eventDetect (tick_detect_block; reads detectFilter and noiseFloor)
  *       eventDetect close callback -> eventLog (ring) and beatRate (beat
  *          analysis), in that order. They are siblings, both fed by
  *          eventDetect; beatRate does NOT read eventLog.
@@ -116,7 +137,9 @@ static_assert(ids_in_order(), "kBlocks must be ordered by dsp_block_id_t");
  */
 constexpr const char *kInInput[] = {"input"};
 constexpr const char *kInLevel[] = {"input", "limiter"};
-constexpr const char *kInEvent[] = {"input", "noiseFloor"};
+constexpr const char *kInDetect[] = {"input"};
+constexpr const char *kInNoise[] = {"detectFilter"};
+constexpr const char *kInEvent[] = {"detectFilter", "noiseFloor"};
 constexpr const char *kInFromEvent[] = {"eventDetect"};
 constexpr const char *kInNotch[] = {"input"};
 constexpr const char *kInFilter[] = {"notch"};
@@ -138,7 +161,8 @@ constexpr dsp_pipeline_node_t kNodes[] = {
     {"input", DSP_NODE_SOURCE, 0, nullptr, 0}, /* raw capture, no inputs */
     node("levelMeter", DSP_NODE_ANALYSIS, 0, kInLevel),
     node("spectrum", DSP_NODE_ANALYSIS, 2, kInInput),
-    node("noiseFloor", DSP_NODE_ANALYSIS, 3, kInInput),
+    node("detectFilter", DSP_NODE_ANALYSIS, 1, kInDetect),
+    node("noiseFloor", DSP_NODE_ANALYSIS, 3, kInNoise),
     node("eventDetect", DSP_NODE_ANALYSIS, 4, kInEvent),
     node("eventLog", DSP_NODE_ANALYSIS, 5, kInFromEvent),
     node("beatRate", DSP_NODE_ANALYSIS, 6, kInFromEvent),
@@ -151,6 +175,9 @@ constexpr dsp_pipeline_node_t kNodes[] = {
     node("limiter", DSP_NODE_PROCESS, 7, kInLimiter),
     node("pcm24", DSP_NODE_SINK, 8, kInPcm),
     node("usb", DSP_NODE_SINK, 9, kInUsb),
+    /* The quartz engine reads the raw codes; its motor front-end filter
+     * (HP4 + LP8 + notch) is internal and reported by getQuartz.filter, not
+     * as a node (the longest hello has no room for one more). */
     node("quartz", DSP_NODE_QUARTZ, 0, kInInput),
 };
 

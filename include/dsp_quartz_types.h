@@ -69,7 +69,7 @@ typedef enum {
 typedef enum {
   DSP_QUARTZ_STATE_IDLE = 0,         /**< Mechanical mode: nothing measured. */
   DSP_QUARTZ_STATE_WAIT_TIMEBASE,    /**< Capture rate not verified yet. */
-  DSP_QUARTZ_STATE_UNSUPPORTED_RATE, /**< Verified rate is not 48 kHz. */
+  DSP_QUARTZ_STATE_UNSUPPORTED_RATE, /**< Verified rate is not 48 or 24 kHz. */
   DSP_QUARTZ_STATE_ACQUIRING,        /**< Running, no rate yet (see reason). */
   DSP_QUARTZ_STATE_MEASURING,        /**< A rate exists and is being refined. */
   DSP_QUARTZ_STATE_DONE,             /**< Motor gate reached; result frozen. */
@@ -106,6 +106,39 @@ typedef enum {
   DSP_QUARTZ_TS_XCORR,         /**< Template cross-correlation. */
   DSP_QUARTZ_TS_COUNT
 } dsp_quartz_ts_method_t;
+
+/**
+ * What a motor measurement does when its gate is reached. The numeric value
+ * is the {@code runMode} parameter value. Names: {@code "single"},
+ * {@code "repeat"}, {@code "continuous"}. LCD and fork have no gate and
+ * always run continuously.
+ */
+typedef enum {
+  /** Freeze at the gate (state {@code done}) until a restart. */
+  DSP_QUARTZ_RUN_SINGLE = 0,
+  /** At the gate keep the result as {@code last} and start the next
+   * measurement; the headline shows the last complete result (default). */
+  DSP_QUARTZ_RUN_REPEAT,
+  /** Ignore the gate: one measurement that keeps refining. */
+  DSP_QUARTZ_RUN_CONTINUOUS,
+  DSP_QUARTZ_RUN_COUNT
+} dsp_quartz_run_mode_t;
+
+/** The last complete motor measurement in {@code repeat} run mode. */
+typedef struct {
+  bool valid;               /**< A measurement has completed since the last
+                                 reset of the results. */
+  uint32_t measurement_id;  /**< Its measurement id. */
+  float elapsed_s;          /**< Its length (s). */
+  float rate_s_day;         /**< Rate with inhibition, calibrated (s/d). */
+  float rate_without_s_day; /**< Rate without inhibition, calibrated. */
+  bool rate_valid;          /**< It produced a rate. */
+  dsp_quartz_inhibition_t inhibition; /**< Its inhibition status. */
+  float inhibition_period_s;          /**< Its period (s); 0 = none. */
+  uint32_t pulses;          /**< Pulses it used. */
+  float cal_ppm;            /**< Correction it was frozen with (ppm). */
+  const char *reason;       /**< Why it ended (static, never null). */
+} dsp_quartz_last_t;
 
 /**
  * LCD measurement progress. Mirrors {@code quartz::LcdStatus}; names are
@@ -150,6 +183,13 @@ typedef struct {
   bool clipped;             /**< A LEFT code hit the rail since start. */
   uint32_t clipped_pulses;  /**< Pulses whose group hit the rail. */
   uint32_t extra_pulses;    /**< Detection / correction bursts logged. */
+  /** Detected pulses dropped by the pulse gate (far below the typical
+   * peak: interference). Pulses still held by its warm-up are not counted
+   * anywhere yet. */
+  uint32_t gated_pulses;
+  /** Pulses are timed on their second lobe (decided per measurement from
+   * the pulse shape; MotorTiming::LobeSelect::kAuto). */
+  bool second_lobe;
   float noise_sigma;        /**< Noise sigma after the 400 Hz high-pass (codes);
                                  0 until the detector has calibrated. */
   float threshold;          /**< Detection threshold, kSigma × sigma (codes). */
@@ -232,6 +272,27 @@ typedef struct {
   float fork_hz;      /**< Selected fork frequency (Hz). */
   dsp_quartz_ts_method_t ts_method; /**< Motor timestamp method. */
   float k_sigma; /**< Motor detection threshold (noise sigmas). */
+  /** Motor front-end filter (HP4 400 Hz + LP8 + notch) is running: true in
+   * motor mode while the engine measures ({@code analysis}), false in every
+   * other mode (mechanical included). LCD and fork keep their own
+   * high-passes; the mechanical graph is never filtered by it. */
+  bool filter_on;
+  float lpf_hz;   /**< LP8 corner in effect (Hz); 0 = off. */
+  float notch_hz; /**< Notch centre in effect (Hz); 0 = off. */
+  float notch_q;  /**< Notch Q. */
+  /** Motor pulse gate: fraction of the typical peak below which a detected
+   * pulse is dropped; 0 = off. */
+  float pulse_gate;
+  /** Motor run mode (what happens at the gate). */
+  dsp_quartz_run_mode_t run_mode;
+  /** Motor measurements completed by {@code repeat} since the results were
+   * last reset (mode, setting or explicit restart). */
+  uint32_t completed_runs;
+  /** The last complete motor measurement ({@code repeat}). */
+  dsp_quartz_last_t last;
+  /** {@code rate_s_day} / {@code rate_valid} come from {@link last} (repeat
+   * mode once a measurement has completed) rather than the running one. */
+  bool headline_from_last;
   /** Capture sample-loss events (DMA overruns) that forced a restart since
    * the mode was selected. */
   uint32_t sample_loss_restarts;

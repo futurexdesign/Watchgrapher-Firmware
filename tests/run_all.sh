@@ -132,6 +132,7 @@ entry beat_math           cxx tests/test_beat_math.cpp
 entry pps_filter          cxx tests/test_pps_filter.cpp
 entry nmea                cxx tests/test_nmea.cpp
 entry ui_format           cxx tests/test_ui_format.cpp
+entry pickup_mux          cxx tests/test_pickup_mux.cpp
 entry dsp_blocks          cxx tests/test_dsp_blocks.cpp src/dsp_blocks.cpp
 entry timebase_log        cxx tests/test_timebase_log.cpp
 entry device_cli_format   cxx tests/test_device_cli_format.cpp src/dsp_blocks.cpp
@@ -179,6 +180,18 @@ else
   fi
 fi
 
+# ---- Python: PCM1808 I2S PIO program on a 64-BCK frame (stdlib only) -----
+pio_log="$out/logs/pcm1808-pio.log"
+if ! command -v "$py" >/dev/null 2>&1; then
+  record pcm1808-pio SKIP "$py not installed"
+elif (cd "$root" && "$py" tests/test_pcm1808_pio.py) >"$pio_log" 2>&1; then
+  record pcm1808-pio PASS ""
+else
+  echo "--> FAIL  pcm1808-pio: test exited non-zero"
+  show_tail "$pio_log"
+  record pcm1808-pio FAIL "see $pio_log"
+fi
+
 # ---- Python: NTP calibration fit (stdlib only) ----------------------------
 py_test="tests/test_calibrate_timebase.py"
 if [[ ! -f "$root/$py_test" ]]; then
@@ -217,6 +230,44 @@ if CXX="$cxx" "$root/tests/dsp_host/build.sh" "$out/dsp_host" >"$dsp_build_log" 
   dsp_built=1
 fi
 
+# dsp_runs_row <name> <clip> <python check> [-- <harness args...>]...
+# Several runs of one clip in one log. Each run is introduced by a
+# "== <index> <args>" line; the python check gets the log and the repo root.
+dsp_runs_row() {
+  local name="$1" clip="$2" check="$3"
+  shift 3
+  local log="$out/logs/$name.log" ok=1 idx=0
+  local args=()
+  if [[ ! -f "$root/$clip" ]]; then
+    record "$name" SKIP "missing $clip"
+    return
+  elif [[ "$dsp_built" -ne 1 ]]; then
+    echo "--> FAIL  $name: tests/dsp_host/build.sh failed"
+    show_tail "$dsp_build_log"
+    record "$name" FAIL "build error (see $dsp_build_log)"
+    return
+  fi
+  : >"$log"
+  while [[ $# -gt 0 ]]; do
+    shift # the "--" that opens a run
+    args=()
+    while [[ $# -gt 0 && "$1" != "--" ]]; do
+      args+=("$1")
+      shift
+    done
+    echo "== $idx ${args[*]}" >>"$log"
+    (cd "$root" && "$out/dsp_host/dsp_wav" "$clip" "${args[@]}") >>"$log" 2>&1 || ok=0
+    idx=$((idx + 1))
+  done
+  if [[ "$ok" -eq 1 ]] && python3 -c "$check" "$log" "$root"; then
+    record "$name" PASS ""
+  else
+    echo "--> FAIL  $name"
+    show_tail "$log"
+    record "$name" FAIL "see $log"
+  fi
+}
+
 # dsp_clip_row <name> <clip> <python check reading the log> <harness args...>
 dsp_clip_row() {
   local name="$1" clip="$2" check="$3"
@@ -238,11 +289,12 @@ dsp_clip_row() {
   fi
 }
 
-# Rate: designed loop rate +4.05 s/d.
+# Default hybrid timing: one handover and the designed +4.05 s/d loop rate.
 dsp_clip_row dsp-host-nh35 assets/synth_clips/nh35_21600.wav '
 import json, sys
 last = [json.loads(l) for l in open(sys.argv[1]) if l.startswith("{\"summary\"")][-1]
 sys.exit(0 if (last["locked"] and last["vphNearest"] == 21600
+               and last["handovers"] == 1 and last["dropTimedBeats"] > 0
                and last["avgLong"]["rateValid"]
                and abs(last["avgLong"]["rateSDay"] - 4.05) <= 0.5) else 1)
 ' --loops 6 --lift 52 --avg 20 --every 100
@@ -255,11 +307,11 @@ last = [json.loads(l) for l in open(sys.argv[1]) if l.startswith("{\"summary\"")
 a = last["avgLong"]
 sys.exit(0 if (a["amplitudeValid"] and abs(a["amplitudeDeg"] - 327) <= 15
                and last["beatsAmplitudeValid"] >= 0.9 * last["beatsRecorded"]) else 1)
-' --loops 4 --lift 52 --avg 20 --every 100
+' --timing unlock --loops 4 --lift 52 --avg 20 --every 100
 
 # Watch change 21600 -> 28800: the rolling mean restarts with the new rate
 # and never carries the old one (it overshot to ~34 s/d before the fix).
-dsp_clip_row dsp-host-switch assets/synth_clips/switch_21600_28800.wav '
+switch_check='
 import json, sys
 rows = [json.loads(l) for l in open(sys.argv[1])]
 fast = [r for r in rows if not r.get("summary") and r["locked"]
@@ -269,7 +321,9 @@ sys.exit(0 if (fast and all(r["stretchS"] >= 5 and (not r["settled"] or
                             abs(r["avgLong"]["rateSDay"] - 3.3) <= 2.0)
                             for r in fast)
                and last["vphNearest"] == 28800) else 1)
-' --loops 1 --lift 52 --avg 10 --every 1
+'
+dsp_clip_row dsp-host-switch assets/synth_clips/switch_21600_28800.wav "$switch_check" --timing unlock --loops 1 --lift 52 --avg 10 --every 1
+dsp_clip_row dsp-host-switch-default assets/synth_clips/switch_21600_28800.wav "$switch_check" --loops 1 --lift 52 --avg 10 --every 1
 
 # Cuts and no watch (beat_analysis.h, item 4 of the timing engine plan).
 #
@@ -292,22 +346,157 @@ ok = (12.0 <= last["firstNoWatchS"] <= 14.0
       and last["avgLong"]["rateValid"] and abs(last["avgLong"]["rateSDay"] + 5.0) <= 0.5)
 sys.exit(0 if ok else 1)
 '
-dsp_clip_row dsp-host-nowatch-change assets/synth_clips/generated/g_change_21600_28800.wav "$nowatch_check" --loops 1 --lift 52 --avg 10 --every 0.5
+dsp_clip_row dsp-host-nowatch-change assets/synth_clips/generated/g_change_21600_28800.wav "$nowatch_check" --timing unlock --loops 1 --lift 52 --avg 10 --every 0.5
 dsp_clip_row dsp-host-nowatch-change-drop assets/synth_clips/generated/g_change_21600_28800.wav "$nowatch_check" --timing drop --loops 1 --lift 52 --avg 10 --every 0.5
 
 # A single knock or a short dropout is not "no watch": the state never reads
-# noWatch and the rate stays within 0.3 s/d of the +5.0 s/d truth.
+# noWatch and the rate stays within 0.3 s/d of the +5.0 s/d truth. On the
+# knocks clip the knock gate must also have refused at least 6 of the 8 knocks
+# (the log name carries the clip).
 quiet_check='
 import json, sys
 last = [json.loads(l) for l in open(sys.argv[1]) if l.startswith("{\"summary\"")][-1]
 a = last["avgLong"]
+need = 6 if "quiet-knocks" in sys.argv[1] else 0
 sys.exit(0 if (last["noWatchBlocks"] == 0 and a["rateValid"]
+               and last["knocksRejected"] >= need
                and abs(a["rateSDay"] - 5.0) <= 0.3) else 1)
 '
 for clip in knocks dropouts; do
-  dsp_clip_row "dsp-host-quiet-$clip" "assets/synth_clips/generated/g_21600_$clip.wav" "$quiet_check" --loops 1 --lift 52 --avg 10 --every 100
+  dsp_clip_row "dsp-host-quiet-$clip" "assets/synth_clips/generated/g_21600_$clip.wav" "$quiet_check" --timing unlock --loops 1 --lift 52 --avg 10 --every 100
   dsp_clip_row "dsp-host-quiet-$clip-drop" "assets/synth_clips/generated/g_21600_$clip.wav" "$quiet_check" --timing drop --loops 1 --lift 52 --avg 10 --every 100
 done
+
+# ---- Item 6: knock gate and detectFilter (beat_analysis.h, dsp_graph.cpp) ----
+# Shared reader for the rows below: runs[i] = {"args", "beats", "summary", "raw"}
+# (raw = the beat and summary lines as text, for exact comparisons).
+runs_py='
+import json, os, sys
+runs = []
+for l in open(sys.argv[1]):
+    if l.startswith("== "):
+        runs.append({"args": l.split(None, 2)[2].strip() if len(l.split(None, 2)) > 2 else "",
+                     "beats": [], "summary": None, "raw": []})
+    elif l.startswith("{\"beat\""):
+        runs[-1]["beats"].append(json.loads(l)["beat"])
+        runs[-1]["raw"].append(l)
+    elif l.startswith("{\"summary\""):
+        runs[-1]["summary"] = json.loads(l)
+        runs[-1]["raw"].append(l)
+root = sys.argv[2]
+def truth(name):
+    return json.load(open(os.path.join(root, "assets/synth_clips/generated", name + ".truth.json")))
+def offgrid(run, tr, tol=0.02):
+    """Beat records not within tol s of a true beat (unlock or drop time)."""
+    t = [b["t_unlock_s"] for b in tr["beats"]] + [b["t_drop_s"] for b in tr["beats"]]
+    return [b for b in run["beats"] if min(abs(b["t_s"] - x) for x in t) > tol]
+'
+
+# The knocks clip (8 knocks at 3-5x a tick's energy between the beats): with
+# the gate off a knock is timed as an accepted beat; with it on (the default)
+# no beat record lies off the true beat grid, at least 6 of the 8 knocks are
+# counted, nothing reads no-watch and the rate keeps its +5.0 s/d truth.
+knock_check="$runs_py"'
+tr = truth("g_21600_knocks")
+off, on = runs[0], runs[1]
+bad_off = [b for b in offgrid(off, tr) if b["status"] != "rejected"]
+ok = (bad_off                                  # the control: the gate has work to do
+      and off["summary"]["knocksRejected"] == 0
+      and not offgrid(on, tr)
+      and on["summary"]["knocksRejected"] >= 6
+      and on["summary"]["noWatchBlocks"] == 0
+      and on["summary"]["avgLong"]["rateValid"]
+      and abs(on["summary"]["avgLong"]["rateSDay"] - 5.0) <= 0.3)
+sys.exit(0 if ok else 1)
+'
+for mode in unlock drop; do
+  dsp_runs_row "dsp-host-knock-gate-$mode" assets/synth_clips/generated/g_21600_knocks.wav "$knock_check" \
+    -- --timing "$mode" --loops 1 --lift 52 --avg 10 --every 100 --beats --knock-ratio 0 \
+    -- --timing "$mode" --loops 1 --lift 52 --avg 10 --every 100 --beats
+done
+
+# knockRatio 0 switches the gate off and a ratio below 1.2 is refused.
+dsp_runs_row dsp-host-knock-gate-clean assets/synth_clips/generated/g_21600_clean.wav "$runs_py"'
+a, b = runs
+ok = (a["summary"]["knocksRejected"] == 0 and b["summary"]["knocksRejected"] == 0
+      and [x["t_s"] for x in a["beats"]] == [x["t_s"] for x in b["beats"]])
+sys.exit(0 if ok else 1)
+' -- --timing drop --loops 1 --lift 52 --avg 10 --every 100 --beats \
+  -- --timing drop --loops 1 --lift 52 --avg 10 --every 100 --beats --knock-ratio 0
+
+# Mains hum (60 Hz at about the tick amplitude): the raw gate never opens, as
+# before item 6. detectFilter (notch 60 + narrow FIR) removes the hum ahead of
+# it and the clip locks and reads +5.0 s/d with the true amplitude; the
+# envelope gate (event_detect detect_source) locks as well (unlock timing).
+hum_check="$runs_py"'
+tr = truth("g_21600_hum60")
+ok = True
+for r in runs:
+    s = r["summary"]
+    a = s["avgLong"]
+    ok = ok and (s["beatsRecorded"] >= 100 and a["rateValid"]
+                 and abs(a["rateSDay"] - 5.0) <= 0.3 and not offgrid(r, tr)
+                 and s["noWatchBlocks"] == 0)
+sys.exit(0 if ok else 1)
+'
+dsp_runs_row dsp-host-hum60-detect-filter assets/synth_clips/generated/g_21600_hum60.wav "$hum_check" \
+  -- --timing unlock --loops 1 --lift 52 --avg 10 --every 100 --beats --detect-filter 60,3 \
+  -- --timing drop --loops 1 --lift 52 --avg 10 --every 100 --beats --detect-filter 60,3 \
+  -- --timing unlock --loops 1 --lift 52 --avg 10 --every 100 --beats --detect-source env
+
+# DPF-01: detectFilter off (its default) is today's detector input, bit for bit.
+# Parameters written while the block is disabled change nothing: the beat list
+# and the summary are the same text as with the defaults, with or without the
+# envelope gate (which is only on in the second pair).
+dpf_check="$runs_py"'
+ok = (runs[0]["raw"] == runs[1]["raw"] and len(runs[0]["raw"]) > 100
+      and runs[2]["raw"] == runs[3]["raw"] and len(runs[2]["raw"]) > 100)
+sys.exit(0 if ok else 1)
+'
+dsp_runs_row dsp-host-detect-filter-off-identical assets/synth_clips/generated/g_21600_knocks.wav "$dpf_check" \
+  -- --timing drop --loops 1 --lift 52 --avg 10 --every 100 --beats \
+  -- --timing drop --loops 1 --lift 52 --avg 10 --every 100 --beats --detect-filter 60,3,off \
+  -- --timing drop --loops 1 --lift 52 --avg 10 --every 100 --beats --detect-source env \
+  -- --timing drop --loops 1 --lift 52 --avg 10 --every 100 --beats --detect-source env --detect-filter 50,2,off
+
+# Delay compensation: with the notch and the 65-tap FIR (group delay 32
+# samples) in the detector's input every beat is stamped within 8 samples
+# (0.17 ms) of the filter-off run and the same beats are found; without the
+# compensation the stamps would sit 32 samples (0.67 ms) late.
+delay_check="$runs_py"'
+base = runs[0]
+ok = all(r["summary"]["beatsRecorded"] == base["summary"]["beatsRecorded"]
+         and len(r["beats"]) == len(base["beats"]) for r in runs[1:])
+for r in runs[1:]:
+    d = [(b["t_s"] - a["t_s"]) * 48000 for a, b in zip(base["beats"], r["beats"])]
+    ok = ok and d and max(abs(x) for x in d) <= 8 and abs(sum(d) / len(d)) <= 6
+    ok = ok and abs(r["summary"]["avgLong"]["rateSDay"] - base["summary"]["avgLong"]["rateSDay"]) <= 0.3
+sys.exit(0 if ok else 1)
+'
+for mode in unlock drop; do
+  dsp_runs_row "dsp-host-detect-filter-delay-$mode" assets/synth_clips/generated/g_21600_clean.wav "$delay_check" \
+    -- --timing "$mode" --loops 1 --lift 52 --avg 10 --every 100 --beats \
+    -- --timing "$mode" --loops 1 --lift 52 --avg 10 --every 100 --beats --detect-filter 0,2 \
+    -- --timing "$mode" --loops 1 --lift 52 --avg 10 --every 100 --beats --detect-filter 60,3 \
+    -- --timing "$mode" --loops 1 --lift 52 --avg 10 --every 100 --beats --detect-filter 50,1
+done
+
+# Switching detectFilter on at 8 s and off at 14 s resets the filter and the
+# event in progress, not the beat history: no cut, one stretch, no missed beat
+# longer than one beat, and the same number of beats as without the toggle.
+dsp_runs_row dsp-host-detect-filter-toggle assets/synth_clips/generated/g_21600_clean.wav "$runs_py"'
+base, tog = runs
+bs = tog["beats"]
+gaps = [b["t_s"] - a["t_s"] for a, b in zip(bs, bs[1:])]
+ok = (tog["summary"]["cuts"] == 0 and tog["summary"]["handovers"] == base["summary"]["handovers"]
+      and sum(1 for b in bs if b["status"] == "started") == 1
+      and len(bs) >= len(base["beats"]) - 1 and max(gaps) <= 0.4
+      and tog["summary"]["avgLong"]["rateValid"]
+      and abs(tog["summary"]["avgLong"]["rateSDay"] - 6.0) <= 0.3)
+sys.exit(0 if ok else 1)
+' -- --timing drop --loops 1 --lift 52 --avg 10 --every 100 --beats \
+  -- --timing drop --loops 1 --lift 52 --avg 10 --every 100 --beats --detect-filter-at 8,60,2 --detect-filter-off-at 14
+
 
 # Recorded Waltham (18,000 A/h, real stray detections): not "no watch".
 dsp_clip_row dsp-host-quiet-waltham assets/synth_clips/waltham_18000.wav '
@@ -316,7 +505,7 @@ last = [json.loads(l) for l in open(sys.argv[1]) if l.startswith("{\"summary\"")
 a = last["avgLong"]
 sys.exit(0 if (last["noWatchBlocks"] == 0 and a["rateValid"]
                and abs(a["rateSDay"] - 20.05) <= 1.0) else 1)
-' --loops 10 --lift 52 --avg 20 --every 100
+' --timing unlock --loops 10 --lift 52 --avg 20 --every 100
 
 # A step of the clock correction (20 ppm at 8 s) is a cut with reason "clock".
 dsp_clip_row dsp-host-cut-clock assets/synth_clips/generated/g_21600_clean.wav '
@@ -448,6 +637,29 @@ sys.exit(0 if ok else 1)
   fi
 fi
 
+# Enable drop timing while the clipped ST3600 loop is already running. These
+# two phases previously chose a weak late pulse as the anchor, producing
+# either a +15.2 s/d rate or a ~1.8 ms beat error. Check the same five settled
+# samples as the board validator, including each sample's beat error and amp.
+for phase in 56.4 56.1; do
+  dsp_clip_row "dsp-host-drop-st3600-at-$phase" assets/synth_clips/st3600_21600.wav "
+import json, sys
+samples = [r for r in map(json.loads, open(sys.argv[1])) if 't' in r]
+times = [$phase + s for s in range(48, 57, 2)]
+rows = [min(samples, key=lambda r: abs(r['t'] - t)) for t in times]
+ok = all(abs(r['t'] - t) <= 0.11 and r['locked'] and r['settled']
+         and r['timingSource'] == 'drop' and r['cuts'] == 0
+         and r['avgLong']['rateValid'] and r['avgLong']['beatErrorValid']
+         and r['avgLong']['amplitudeValid']
+         and abs(r['avgLong']['rateSDay'] - 12.05) <= 0.25
+         for r, t in zip(rows, times))
+avg = [r['avgLong'] for r in rows]
+ok = (ok and all(a['beatErrorMs'] <= 0.6
+                 and 312 <= a['amplitudeDeg'] <= 342 for a in avg))
+sys.exit(0 if ok else 1)
+" --timing unlock --timing-at "$phase" --loops 28 --lift 52 --avg 20 --every 0.2
+done
+
 # Shape windows (drop mode, items 2 and 3 of the timing engine plan): per-side
 # amplitude from averaged 2 s windows and a signed, unlock-corrected beat
 # error. Tick is the side that is late in the drop beat error, so with the
@@ -519,6 +731,162 @@ a = last["avgLong"]
 sys.exit(0 if (a["amplitudeValid"] and abs(a["amplitudeDeg"] - 261) <= 10
                and last["windowsUsed"] >= 5) else 1)
 ' --timing drop --loops 6 --lift 52 --avg 20 --every 100
+
+# Span fit (item 5 of the timing engine plan): the long average rate is one
+# exact solve over the 1 s block sums of the stretch (beat_fit.h, beat_span_t).
+#
+# Known constant rates (generated truth): the span rate is within 0.05 s/d of
+# the truth in drop mode, on clean, clipped, dropout, knock, unlock-louder,
+# 20 dB SNR, beat-error, unequal-lift and three other beat-rate recordings. The
+# 20 dB clip read -17.4 s/d from its unlock-timed beats before the handover
+# discard, +5.3 with the rolling mean.
+if [[ "$dsp_built" -ne 1 ]]; then
+  echo "--> FAIL  dsp-host-span-rate-truth: tests/dsp_host/build.sh failed"
+  show_tail "$dsp_build_log"
+  record dsp-host-span-rate-truth FAIL "build error (see $dsp_build_log)"
+else
+  span_log="$out/logs/dsp-host-span-rate-truth.log"
+  span_clips="g_21600_clean g_21600_clip30 g_21600_dropouts g_21600_knocks
+    g_21600_unlock_louder g_21600_snr20 g_21600_rate_m30 g_21600_rate_p25
+    g_21600_be_m0.8 g_21600_be_p0.3 g_21600_lift_unequal g_18000_clean
+    g_28800_clean g_36000_clean"
+  if (cd "$root" &&
+      for clip in $span_clips; do
+        echo "== $clip"
+        "$out/dsp_host/dsp_wav" "assets/synth_clips/generated/$clip.wav" \
+          --timing drop --loops 1 --lift 52 --avg 20 --every 100
+      done) >"$span_log" 2>&1 &&
+     python3 -c '
+import json, sys
+root, clip, rows = sys.argv[2], None, {}
+for l in open(sys.argv[1]):
+    if l.startswith("== "):
+        clip = l.split()[1]
+    elif l.startswith("{\"summary\""):
+        rows[clip] = json.loads(l)
+bad = []
+for clip, r in rows.items():
+    truth = json.load(open(f"{root}/assets/synth_clips/generated/{clip}.truth.json"))
+    want = truth["segments"][-1]["rate_s_day"]
+    a = r["avgLong"]
+    if not (a["rateValid"] and abs(a["rateSDay"] - want) < 0.05 and a["beatsUsed"] >= 60):
+        bad.append((clip, want, a["rateSDay"], a["beatsUsed"]))
+for b in bad:
+    print("span rate off:", b)
+sys.exit(0 if not bad and len(rows) == 14 else 1)
+' "$span_log" "$root"; then
+    record dsp-host-span-rate-truth PASS ""
+  else
+    echo "--> FAIL  dsp-host-span-rate-truth"
+    show_tail "$span_log"
+    record dsp-host-span-rate-truth FAIL "see $span_log"
+  fi
+fi
+
+# Slow drift (+10 -> +14 s/d over 30 s): the span rate is the exact fit of the
+# beats it holds, so it matches a least-squares fit through the last
+# beatsUsed truth beats (drop times) within 0.05 s/d. The uncertainty and the
+# 5-95 % spread need windows: absent with avgS 10, present with avgS 25, and
+# the spread then brackets the span rate.
+span_drift_check='
+import json, sys
+log = sys.argv[1]
+last = [json.loads(l) for l in open(log) if l.startswith("{\"summary\"")][-1]
+truth = json.load(open("assets/synth_clips/generated/g_21600_drift.truth.json"))
+a = last["avgLong"]
+n = a["beatsUsed"]
+beats = truth["beats"][-n:]
+# Least squares t = a + P*k + c*s over the same beats (centred sums).
+ks = [b["k"] for b in beats]
+ss = [1.0 if k % 2 == 0 else -1.0 for k in ks]
+ts = [b["t_drop_s"] for b in beats]
+m = float(len(ks))
+kb, sb, tb = sum(ks) / m, sum(ss) / m, sum(ts) / m
+skk = sum((k - kb) ** 2 for k in ks)
+sss = sum((s - sb) ** 2 for s in ss)
+sks = sum((k - kb) * (s - sb) for k, s in zip(ks, ss))
+skt = sum((k - kb) * (t - tb) for k, t in zip(ks, ts))
+sst = sum((s - sb) * (t - tb) for s, t in zip(ss, ts))
+det = skk * sss - sks * sks
+p = (skt * sss - sst * sks) / det
+want = (3600.0 / 21600.0 / p - 1.0) * 86400.0
+ok = a["rateValid"] and n >= 50 and abs(a["rateSDay"] - want) < 0.05
+if AVG < 15:
+    ok = ok and a["rateUncertaintySDay"] is None and a["rateP5SDay"] is None
+else:
+    ok = (ok and a["rateUncertaintySDay"] is not None and a["rateUncertaintySDay"] > 0
+          and a["rateP5SDay"] <= a["rateSDay"] <= a["rateP95SDay"])
+print("span", a["rateSDay"], "truth-beat fit", round(want, 4), "n", n)
+sys.exit(0 if ok else 1)
+'
+for avg in 10 25; do
+  dsp_clip_row "dsp-host-span-drift-avg$avg" assets/synth_clips/generated/g_21600_drift.wav "AVG = $avg
+$span_drift_check" --timing drop --loops 1 --lift 52 --avg "$avg" --every 100
+done
+
+# Never across a cut: the watch change at 17 s (plus 5 s of handling noise from
+# 12 s) leaves no beat of the old watch in the span. Whenever the span reports
+# a rate, its beats number no more than the stretch can hold (stretchS at the
+# locked rate, plus two), in both timing modes.
+cut_span_check='
+import json, sys
+rows = [json.loads(l) for l in open(sys.argv[1])]
+body = [r for r in rows if not r.get("summary")]
+valid = [r for r in body if r["avgLong"]["rateValid"]]
+ok = bool(valid) and all(
+    0 < r["avgLong"]["beatsUsed"] <= r["stretchS"] * r["vphNearest"] / 3600.0 + 2
+    for r in valid)
+ok = ok and all(r["avgLong"]["beatsUsed"] == 0 for r in body if not r["avgLong"]["rateValid"])
+sys.exit(0 if ok else 1)
+'
+for mode in unlock drop; do
+  dsp_clip_row "dsp-host-span-cut-$mode" assets/synth_clips/generated/g_change_21600_28800.wav "$cut_span_check" --timing "$mode" --loops 1 --lift 52 --avg 10 --every 0.5
+done
+
+# Support figures (item 7): beatsUsed / beatsExpected / windowsUsed /
+# windowsTotal under avgLong. On a clean clip the span never holds more beats
+# than the nominal grid places (beatsUsed <= beatsExpected whenever both are
+# nonzero) and holds nearly all of them at the end (>= 90 %); beatsExpected is
+# 0 whenever the rate is not valid; and in drop mode windowsUsed is present
+# (>= 1, <= windowsTotal) and equals the top-level amplitude window counter of
+# the summary.
+support_check='
+import json, sys
+rows = [json.loads(l) for l in open(sys.argv[1])]
+body = [r for r in rows if not r.get("summary")]
+last = rows[-1]
+both = [r for r in body
+        if r["avgLong"]["beatsUsed"] > 0 and r["avgLong"]["beatsExpected"] > 0]
+a = last["avgLong"]
+ok = bool(both) and all(r["avgLong"]["beatsUsed"] <= r["avgLong"]["beatsExpected"]
+                        for r in both)
+ok = ok and all(r["avgLong"]["beatsExpected"] == 0
+                for r in body if not r["avgLong"]["rateValid"])
+ok = ok and a["beatsExpected"] >= 30 and a["beatsUsed"] >= 0.9 * a["beatsExpected"]
+if DROP:
+    ok = ok and a["amplitudeValid"] and a["windowsUsed"] >= 1
+    ok = ok and a["windowsUsed"] <= a["windowsTotal"]
+    ok = ok and a["windowsUsed"] == last["windowsUsed"] and a["windowsTotal"] == last["windowsTotal"]
+else:
+    ok = ok and a["windowsUsed"] == 0
+print("beats", a["beatsUsed"], "of", a["beatsExpected"], "windows", a["windowsUsed"], "of", a["windowsTotal"])
+sys.exit(0 if ok else 1)
+'
+dsp_clip_row dsp-host-support-drop assets/synth_clips/generated/g_21600_clean.wav "DROP = True
+$support_check" --timing drop --loops 1 --lift 52 --avg 20 --every 0.5
+dsp_clip_row dsp-host-support-unlock assets/synth_clips/generated/g_21600_clean.wav "DROP = False
+$support_check" --timing unlock --loops 1 --lift 52 --avg 20 --every 0.5
+
+# Without analysis (USB microphone mode) there is nothing to count: all four
+# support figures are 0.
+dsp_clip_row dsp-host-support-usb assets/synth_clips/nh35_21600.wav '
+import json, sys
+rows = [json.loads(l) for l in open(sys.argv[1])]
+a = rows[-1]["avgLong"]
+ok = (a["beatsUsed"] == 0 and a["beatsExpected"] == 0
+      and a["windowsUsed"] == 0 and a["windowsTotal"] == 0)
+sys.exit(0 if ok else 1)
+' --mode usb --timing drop --loops 6 --lift 52 --avg 20 --every 5
 
 # USB microphone mode (TIMING_ENGINE_PLAN.md section 8, U2): only tick
 # detection and the A/h lock run. Recorded NH35 in drop mode, which would use

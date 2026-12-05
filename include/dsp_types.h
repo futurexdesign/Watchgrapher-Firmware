@@ -67,6 +67,13 @@ typedef enum {
   DSP_BLOCK_AGC,
   DSP_BLOCK_FIR_BANK,
   DSP_BLOCK_SPECTRUM,
+  /**
+   * Detection pre-filter (analysis): a mains notch and a 65-tap linear-phase
+   * FIR band-pass in front of {@code noise_floor} and {@code event_detect}. It
+   * filters a copy of the block; the raw block still feeds the level meter, the
+   * spectrum and the process path. Disabled by default.
+   */
+  DSP_BLOCK_DETECT_FILTER,
   DSP_BLOCK_COUNT
 } dsp_block_id_t;
 
@@ -100,6 +107,14 @@ typedef struct {
   float noise_floor;     /**< Noise EMA at close time. */
   float snr_db;          /**< 20*log10(peak / noise). */
   float energy;          /**< Sum of x^2 over the open window. */
+  /**
+   * Sum of the detection signal squared over the open window: the envelope
+   * (mean rectified 1.5 kHz high-pass, 0.2 ms) when {@code detectSource} is
+   * the envelope, else {@code |x|} (so it equals {@code energy}). The knock
+   * gate compares this figure between beats; the high-pass leaves mains hum
+   * and handling rumble out of it.
+   */
+  float env_energy;
   float confidence;      /**< Heuristic 0..1 from peak / threshold. */
 } dsp_event_t;
 
@@ -174,13 +189,63 @@ typedef struct {
   bool amplitude_valid;
   /** True when beat error and amplitude are valid (and a lock exists). */
   bool beat_error_angle_valid;
+  /**
+   * Uncertainty (±) of {@code rate_s_day} in s/d: the standard error of the
+   * mean of the non-overlapping 10 s window rates inside the span (sample
+   * standard deviation / √n, as opentimegrapher M2 reports it). Only
+   * {@code avg_long} carries it; it needs at least two non-overlapping
+   * windows, i.e. a span of {@code avg_s} of about 20 s or more.
+   */
+  float rate_uncertainty_s_day;
+  /** {@code rate_uncertainty_s_day} is a reading. */
+  bool rate_uncertainty_valid;
+  /**
+   * 5th and 95th percentile (s/d) of all 10 s window rates inside the span
+   * (windows step 5 s, so neighbours overlap). Only {@code avg_long}; needs at
+   * least two windows ({@code avg_s} of about 15 s or more).
+   */
+  float rate_p5_s_day;
+  float rate_p95_s_day;
+  /** {@code rate_p5_s_day} and {@code rate_p95_s_day} are readings. */
+  bool rate_spread_valid;
+  /**
+   * Beats that entered the span fit behind {@code rate_s_day} (only
+   * {@code avg_long}); 0 while {@code rate_valid} is false.
+   */
+  uint32_t beats_used;
+  /**
+   * Beats the span behind {@code rate_s_day} could hold at the locked nominal
+   * rate (only {@code avg_long}): the most beats a grid of the nominal
+   * half-period places between the oldest block the span solve used (a 1 s
+   * boundary of the stretch, later than the stretch start once {@code avg_s}
+   * is shorter than the stretch, or the first beat after {@code settleS}) and
+   * the newest accepted beat, both ends included ({@code round(span /
+   * half_period) + 1}: half a beat of slack for the watch's own rate error).
+   * It is the denominator of
+   * the "540 of 600 beats" chip, so {@code beats_used <= beats_expected}
+   * whenever both are nonzero. 0 while {@code rate_valid} is false (unlocked,
+   * analysis off, a cut, or no valid span).
+   */
+  uint32_t beats_expected;
+  /**
+   * Shape windows of the span that gave an amplitude on both sides (only
+   * {@code avg_long}); the same counter as
+   * {@link dsp_beat_rate_t#amplitude_windows_used}. Drop mode only; 0
+   * otherwise.
+   */
+  uint32_t windows_used;
+  /**
+   * Shape windows of the span that held any beat (only {@code avg_long}); the
+   * same counter as {@link dsp_beat_rate_t#amplitude_windows_total}.
+   */
+  uint32_t windows_total;
 } dsp_beat_timing_window_t;
 
 /**
  * Why the beat analysis started a new stretch (a "cut"). Nothing is fitted or
- * averaged across a cut: the rate fit, the rolling means, the amplitude
- * history and, when the nominal rate changed, the stage-B templates start
- * empty. See {@code beat_analysis.h}.
+ * averaged across a cut: the rate fit, the rolling means, the span fit's
+ * blocks, the amplitude history and, when the nominal rate changed, the stage-B
+ * templates start empty. See {@code beat_analysis.h}.
  */
 typedef enum {
   /** No cut since the stream reset. */
@@ -251,6 +316,9 @@ typedef enum {
  * (last computed tick set). {@code avg_1s} / {@code avg_long} are arithmetic
  * means of those instant values over rolling wall-clock windows: 1 s, and
  * the configurable integration time {@code avg_s} (beat param, default 10 s).
+ * The exception is the rate and beat error of {@code avg_long}: they are one
+ * least-squares fit over the beats of the span ({@code beat_span_t}), with
+ * the uncertainty, spread and beat count of {@link dsp_beat_timing_window_t}.
  */
 typedef struct {
   float vph_raw;             /**< Vibrations per hour from median half-interval. */
@@ -285,6 +353,13 @@ typedef struct {
    * plus the side's mean lift once the fit runs on drop times.
    */
   uint32_t drop_fallbacks;
+  /**
+   * Events the knock gate refused since the stream reset: closed windows whose
+   * envelope energy exceeded {@code knockRatio} times the running median of the
+   * accepted beats' energies. A refused event enters no interval history, fit,
+   * span, window or template.
+   */
+  uint32_t knocks_rejected;
   /** Analysis state (see {@link dsp_beat_state_t}). */
   dsp_beat_state_t state;
   /**
@@ -367,7 +442,8 @@ typedef struct {
 
   dsp_beat_timing_window_t instant; /**< Last computed tick set (same as top-level). */
   dsp_beat_timing_window_t avg_1s;  /**< Rolling ~1 s mean of instant values. */
-  dsp_beat_timing_window_t avg_long; /**< Rolling mean over {@code avg_s} seconds. */
+  dsp_beat_timing_window_t avg_long; /**< Over {@code avg_s} seconds: rolling
+                                        mean, rate and BE from the span fit. */
   float avg_s;                       /**< Integration time of {@code avg_long} (s). */
 } dsp_beat_rate_t;
 

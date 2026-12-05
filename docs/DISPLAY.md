@@ -34,14 +34,19 @@ TREND 2 min                       ±20 s/d
 ```
 28,800 bph                  USB  (BT) (GPS)   ← header, unchanged
 ──────────────────────────────────────────
-                 USB                          ← size 3, centred
-                AUDIO                         ← size 3, centred
+              USB AUDIO                       ← size 2, centred
+IN                         -24 / -12
+[██████████████████████   │    ]
+OUT                         -14 / -2
+[██████████████████████████   │]
+           RMS / PEAK dBFS
             timing on host                    ← size 1
-             analysis off
 ```
 
-  "USB" over "AUDIO" is the largest text that fits: "USB AUDIO" on one line is 162 px at size 3, and 108 px at size 2. The same section replaces the quartz readouts in USB mode; the quartz header (mode tag, `UNCAL`, badges) stays. Timing is analysed only in standalone mode: in USB mode the host does the measuring, and the device runs only tick detection and the beat-rate lock, which is what the header shows (nominal rate when locked, otherwise the status text). The rate and beat-error fit, amplitude, the beat records and the quartz engine are off (`getBeat.analysis` and `getQuartz.analysis` read `"off"`; see [HID_CONTROL_PLANE.md §5.4](HID_CONTROL_PLANE.md)). The trend history keeps its samples, so switching back to standalone shows the trend as it was. Idle dimming and contrast are unchanged. Screens: `usb_01_locked`, `usb_02_listening`, `usb_03_quartz_motor`.
-- **Rate, amplitude and beat error** are rolling means over the configured integration time, **10 s** by default (`avgLong` in HID `getBeat`, `avg<N>s` in `dsp beat`). Change it with `dsp set beat avg_s <1-60>`, the HID `beatRate.avgS` param, or the *average* selector in the WebHID page; the caption follows it. They show `---` / `-.-` until timing is locked.
+  The meters show the same input and output DSP levels as the web app. The filled portion is RMS and the vertical marker is peak, on a −90 to 0 dBFS scale. Both meters clear when capture stops. The same section replaces the quartz readouts in USB mode; the quartz header (mode tag, `UNCAL`, badges) stays. In USB mode the host does the timing and the device still detects ticks and tracks beat-rate lock for the mechanical header. The rate and beat-error fit, amplitude, the beat records and the quartz engine are off (`getBeat.analysis` and `getQuartz.analysis` read `"off"`; see [HID_CONTROL_PLANE.md §5.4](HID_CONTROL_PLANE.md)). The trend history keeps its samples when switching back to standalone. Screens: `usb_01_locked`, `usb_02_listening`, `usb_03_quartz_motor`.
+
+  ![USB Audio screen with input and output meters](images/oled/usb_01_locked.png)
+- **Rate, amplitude and beat error** are averages over the configured integration time, **10 s** by default (the rate and beat error are one fit through the beats of that span, the amplitude a rolling mean or shape-window median) (`avgLong` in HID `getBeat`, `avg<N>s` in `dsp beat`). Change it with `dsp set beat avg_s <1-60>`, the HID `beatRate.avgS` param, or the *average* selector in the WebHID page; the caption follows it. They show `---` / `-.-` until timing is locked.
 - **Beat lock** is shown by the header switching from a status message to the nominal rate.
 - **Mode tag** (`SA` or `USB`, right-aligned at the right end of the header, left of the GPS badge when there is one; also on the quartz screens): `SA` means the device is in **standalone** mode (it measures on its own, started at boot) and shows the readout, `USB` means **USB microphone** mode (capture follows the host's audio stream, or a `run start`) and shows the USB Audio section. The two modalities are described in [HID_CONTROL_PLANE.md §5.4](HID_CONTROL_PLANE.md). The tag is not shown until core 0 has published (`starting...`). The header text is at most 11 characters (66 px), so the tag never collides with it, even beside the Bluetooth and GPS badges.
 - **GPS badge** (top right, only in builds with `-DPPS_GPIO=N`): solid, inverse `GPS` while the timebase is disciplined by GPS 1 PPS; outlined while PPS is not locked (no fix, no signal, or still averaging), in which case the stored calibration is in use. Without a PPS build there is no badge.
@@ -63,7 +68,7 @@ TREND 2 min                       ±20 s/d
   - The vertical scale picks the smallest of ±2, 5, 10, 20, 50 … 1000 s/d that fits the history, and is shown top right.
   - Periods without a lock show as gaps. That makes it easy to watch the rate settle after a regulator adjustment.
 
-The display redraws at 2 Hz, but a frame is only sent over I²C when it differs from the last one; the averaged values and the trend change about once a second, so most frames are skipped. It drops to low contrast (`0x04`) while nothing is running (no stream, no run latch), to slow OLED wear. A standalone device that is measuring is "running" and keeps the normal contrast.
+The USB meters animate at 20 Hz from 10 Hz DSP readings. The RMS bars rise quickly and decay more slowly. Peak markers hold for 350 ms before falling. Standalone and idle screens update at 2 Hz. Only changed spans are sent over I²C. The OLED drops to low contrast (`0x04`) while nothing is running (no stream, no run latch), to slow wear.
 
 ## Quartz screens
 
@@ -146,7 +151,7 @@ The mechanical trend graph keeps sampling (as gaps) while a quartz mode is activ
 
 - The streaming brightness is `DISPLAY_CONTRAST` (default `0x7F`, range 1–255). The previous firmware used `0x2F`, below the `0x4F` the library's own init sequence leaves behind, so the panel actually dimmed when a stream started.
 - Try values live without rebuilding: `display contrast 200`, and `display period 1000` to change the frame period (100–5000 ms). Neither is saved; put the value you like in `platformio.ini` as `-DDISPLAY_CONTRAST=…`.
-- `display` reports `sent=` / `skipped=` frame counts, which shows how often the panel is actually being written.
+- `display` reports `sent=` / `skipped=` frame counts. The first frame sends the whole panel, then each refresh sends just the changed column span on each affected page. An I²C write failure causes the next refresh to resend the whole panel.
 - Higher contrast ages the OLED faster, and the panel's segment current is shared, so screens with many lit pixels look slightly dimmer than sparse ones regardless of refresh rate.
 
 ## Wiring

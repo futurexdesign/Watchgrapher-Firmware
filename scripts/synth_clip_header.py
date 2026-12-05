@@ -23,10 +23,8 @@ Import("env")  # noqa: F821 (provided by PlatformIO / SCons)
 def _requested_clip(environment):
     """The TG_SYNTH_CLIP value from build_flags or PLATFORMIO_BUILD_FLAGS, or None."""
     flags = []
-    try:
-        flags += environment.GetProjectOption("build_flags").split("\n")
-    except Exception:  # noqa: BLE001 (option absent)
-        pass
+    configured = environment.GetProjectOption("build_flags", [])
+    flags.extend([configured] if isinstance(configured, str) else configured)
     flags.append(os.environ.get("PLATFORMIO_BUILD_FLAGS", ""))
     found = None
     for chunk in flags:

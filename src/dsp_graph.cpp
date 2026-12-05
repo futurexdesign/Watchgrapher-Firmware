@@ -8,6 +8,11 @@
  * gain → AGC → limiter) runs only when master bypass is off. Output is signed
  * PCM24 in int32 containers for {@code audio_ring}.
  *
+ * Detection path: the raw block feeds the level meter, the spectrum and the
+ * process path. A copy goes through the optional {@code detect_filter} (own
+ * notch + 65-tap FIR) and then through noise floor, the envelope front end and
+ * the tick detector.
+ *
  * Continuity: enabling a heavy process block arms a short attribution window.
  * If ring underruns or USB short-writes spike in that window, the block is
  * auto-ejected and an async CLI error string is queued.
@@ -91,6 +96,51 @@ float g_fir_coeffs[kFirTaps];
 float g_fir_state[kFirTaps + DSP_MAX_BLOCK];
 bool g_fir_active = false;
 dsp_filter_preset_t g_fir_preset = DSP_FILTER_BYPASS;
+
+/*
+ * Detection pre-filter ({@code detect_filter}): its own notch and FIR, never
+ * the process-path instances above. 65 taps (odd) give a whole-sample group
+ * delay of 32 samples, 0.667 ms at 48 kHz, which analyze() compensates.
+ */
+constexpr uint32_t kDetFirTaps = 65u;
+constexpr uint32_t kDetFirDelay = (kDetFirTaps - 1u) / 2u;
+/** Samples after a filter reset whose output is transient, not signal. */
+constexpr uint32_t kDetWarmUp = kDetFirTaps - 1u;
+arm_biquad_casd_df1_inst_f32 g_det_notch;
+float g_det_notch_state[4];
+float g_det_notch_coeffs[5];
+bool g_det_notch_active = false;
+float g_det_notch_hz = 0.f; /* 0 (off), 50 or 60 */
+arm_fir_instance_f32 g_det_fir;
+float g_det_fir_coeffs[kDetFirTaps];
+float g_det_fir_state[kDetFirTaps + DSP_MAX_BLOCK];
+bool g_det_fir_active = false;
+dsp_filter_preset_t g_det_preset = DSP_FILTER_WIDE;
+/** Filtered samples still to be discarded after a reset or retune. */
+uint32_t g_det_warm = 0;
+/** Filtered copy of the block for the detector. */
+float g_det_buf[DSP_MAX_BLOCK];
+
+/**
+ * Default of {@code event_detect detect_source}: {@code false} gates stage A on
+ * raw {@code |x|} as before item 6, {@code true} on the 1.5 kHz high-pass
+ * envelope of stage B (immune to mains hum and rumble, so a hummed clip locks).
+ * The envelope is not the default: handling noise only reaches it as a few
+ * events, so the no-watch rule (item 4) reacts seconds late and the watch-change
+ * rows fail. The hum remedy that costs nothing else is {@code detectFilter}
+ * (notch + narrow FIR) ahead of the raw gate.
+ */
+constexpr bool kDetectEnvDefault = false;
+bool g_detect_env = kDetectEnvDefault;
+/** Envelope floor of the open threshold (mean rectified high-passed FS). */
+constexpr float kEnvOpenFloor = 5e-4f;
+/** Envelope of the current block at the source rate (stage A's gate). */
+float g_env[DSP_MAX_BLOCK];
+/** Quiet-block mean of the envelope, and an EMA of its block mean. */
+float g_env_noise = 1e-4f;
+float g_env_ema = 0.f;
+/** EMA of the detector input's block RMS (the raw {@code 4×pre_rms} guard). */
+float g_det_rms_ema = 0.f;
 
 /* Spectrum (analysis). */
 constexpr uint32_t kFftN = 512u;
@@ -230,35 +280,61 @@ void design_biquad_pair(dsp_filter_preset_t preset) {
 }
 
 /**
- * Designs a narrow RBJ notch at {@code g_notch_hz} using {@code g_source_hz}.
- * CMSIS DF1 stores feedback coeffs with opposite sign to the TF denominator.
+ * Computes a narrow RBJ notch (Q 30) for a mains frequency, as one CMSIS DF1
+ * stage. CMSIS DF1 stores feedback coeffs with opposite sign to the TF
+ * denominator.
+ *
+ * @param hz Notch centre; outside 40..70 Hz nothing is designed.
+ * @param fs Sample rate (Hz).
+ * @param c Receives {@code b0, b1, b2, a1, a2}.
+ * @return {@code false} when {@code hz} is outside the mains range.
  */
-void design_notch(void) {
-  g_notch_active = false;
-  if (g_notch_hz < 40.f || g_notch_hz > 70.f) {
-    return;
+bool notch_coeffs(float hz, float fs, float *c) {
+  if (hz < 40.f || hz > 70.f) {
+    return false;
   }
-  const auto fs = static_cast<float>(g_source_hz);
-  const float w0 = kTwoPi * g_notch_hz / fs;
+  const float w0 = kTwoPi * hz / fs;
   const float cosw = cosf(w0);
   const float Q = 30.f;
   const float alpha = sinf(w0) / (2.f * Q);
   const float a0 = 1.f + alpha;
-  g_notch_coeffs[0] = 1.f / a0;
-  g_notch_coeffs[1] = (-2.f * cosw) / a0;
-  g_notch_coeffs[2] = 1.f / a0;
-  g_notch_coeffs[3] = (2.f * cosw) / a0;       /* CMSIS a1 = -a1_tf */
-  g_notch_coeffs[4] = -(1.f - alpha) / a0;      /* CMSIS a2 = -a2_tf */
+  c[0] = 1.f / a0;
+  c[1] = (-2.f * cosw) / a0;
+  c[2] = 1.f / a0;
+  c[3] = (2.f * cosw) / a0;  /* CMSIS a1 = -a1_tf */
+  c[4] = -(1.f - alpha) / a0; /* CMSIS a2 = -a2_tf */
+  return true;
+}
+
+/** Designs the process-path notch at {@code g_notch_hz}. */
+void design_notch(void) {
+  g_notch_active = false;
+  if (!notch_coeffs(g_notch_hz, static_cast<float>(g_source_hz),
+                    g_notch_coeffs)) {
+    return;
+  }
   memset(g_notch_state, 0, sizeof(g_notch_state));
   arm_biquad_cascade_df1_init_f32(&g_notch, 1, g_notch_coeffs, g_notch_state);
   g_notch_active = true;
 }
 
-/** Hamming-window FIR bandpass (linear phase), unity-ish midband gain. */
-void design_fir(dsp_filter_preset_t preset) {
-  g_fir_active = false;
+/**
+ * Hamming-window FIR bandpass (linear phase), normalised to unit coefficient
+ * energy: white noise keeps its level and the in-band gain is about 1.2
+ * (wide) to 1.8 (narrow). Bandpass DC gain is ~0, so DC normalisation would be
+ * meaningless. With an odd tap count the group delay is {@code (taps - 1) / 2}
+ * whole samples.
+ *
+ * @param preset Band: wide 160 Hz..16 kHz, medium 400 Hz..12 kHz, narrow
+ *        800 Hz..8 kHz; bypass designs nothing.
+ * @param taps Tap count.
+ * @param coeffs Receives {@code taps} coefficients.
+ * @return {@code false} when nothing was designed (bypass, or an empty band at
+ *         this source rate).
+ */
+bool fir_taps(dsp_filter_preset_t preset, uint32_t taps, float *coeffs) {
   if (preset == DSP_FILTER_BYPASS) {
-    return;
+    return false;
   }
   float hp = 160.f, lp = 16000.f;
   if (preset == DSP_FILTER_MEDIUM) {
@@ -277,11 +353,11 @@ void design_fir(dsp_filter_preset_t preset) {
     hp = 1.f;
   }
   if (hp >= lp) {
-    return;
+    return false;
   }
   const float fc1 = hp / fs;
   const float fc2 = lp / fs;
-  const auto M = static_cast<int>(kFirTaps);
+  const auto M = static_cast<int>(taps);
   const auto mid = 0.5f * static_cast<float>(M - 1);
   for (int n = 0; n < M; n++) {
     auto k = static_cast<float>(n) - mid;
@@ -294,25 +370,72 @@ void design_fir(dsp_filter_preset_t preset) {
     }
     const float w =
         0.54f - 0.46f * cosf(kTwoPi * static_cast<float>(n) / static_cast<float>(M - 1));
-    g_fir_coeffs[n] = ideal * w;
+    coeffs[n] = ideal * w;
   }
-  /*
-   * Normalize to unit coefficient energy (bandpass DC gain is ~0, so DC
-   * normalization is meaningless) — keeps midband impulse energy moderate.
-   */
   float energy = 0.f;
-  for (uint32_t i = 0; i < kFirTaps; i++) {
-    energy += g_fir_coeffs[i] * g_fir_coeffs[i];
+  for (uint32_t i = 0; i < taps; i++) {
+    energy += coeffs[i] * coeffs[i];
   }
   if (energy > 1e-18f) {
-    const float s = 1.f / sqrtf(energy);
-    for (uint32_t i = 0; i < kFirTaps; i++) {
-      g_fir_coeffs[i] *= s;
+    const float sc = 1.f / sqrtf(energy);
+    for (uint32_t i = 0; i < taps; i++) {
+      coeffs[i] *= sc;
     }
+  }
+  return true;
+}
+
+/** Designs the process-path FIR bandpass for {@code preset}. */
+void design_fir(dsp_filter_preset_t preset) {
+  g_fir_active = false;
+  if (!fir_taps(preset, kFirTaps, g_fir_coeffs)) {
+    return;
   }
   memset(g_fir_state, 0, sizeof(g_fir_state));
   arm_fir_init_f32(&g_fir, kFirTaps, g_fir_coeffs, g_fir_state, DSP_MAX_BLOCK);
   g_fir_active = true;
+}
+
+/**
+ * Clears the detection filter's state and restarts its warm-up. Does not touch
+ * the design.
+ */
+void reset_detect_filter_state() {
+  memset(g_det_notch_state, 0, sizeof(g_det_notch_state));
+  memset(g_det_fir_state, 0, sizeof(g_det_fir_state));
+  g_det_warm = g_det_fir_active ? kDetWarmUp : 0u;
+}
+
+/**
+ * Designs the detection filter from the block's enable flag and its parameters
+ * (notch first, then the FIR; either may be absent), resets its state, and
+ * drops the detector's event in progress so that no event mixes filtered and
+ * unfiltered samples (the beat history stays). Disabled, the detector reads the
+ * raw block and the results are those of a graph without the block.
+ *
+ * @param abort_event Also abort the detector's open event (a change of the
+ *        detector input); {@code false} at init.
+ */
+void design_detect_filter(bool abort_event) {
+  g_det_notch_active = false;
+  g_det_fir_active = false;
+  if (g_en[DSP_BLOCK_DETECT_FILTER]) {
+    if (notch_coeffs(g_det_notch_hz, static_cast<float>(g_source_hz),
+                     g_det_notch_coeffs)) {
+      arm_biquad_cascade_df1_init_f32(&g_det_notch, 1, g_det_notch_coeffs,
+                                      g_det_notch_state);
+      g_det_notch_active = true;
+    }
+    if (fir_taps(g_det_preset, kDetFirTaps, g_det_fir_coeffs)) {
+      arm_fir_init_f32(&g_det_fir, kDetFirTaps, g_det_fir_coeffs,
+                       g_det_fir_state, DSP_MAX_BLOCK);
+      g_det_fir_active = true;
+    }
+  }
+  reset_detect_filter_state();
+  if (abort_event) {
+    tick_detect_abort_event();
+  }
 }
 
 void spectrum_push(const float *x, uint32_t n) {
@@ -370,13 +493,64 @@ void spectrum_push(const float *x, uint32_t n) {
 }
 
 /**
- * Analysis path: meters, noise EMA, spectrum, then the
+ * Detection input for one block: the raw block itself, or, with the
+ * {@code detect_filter} active, a filtered copy in {@code g_det_buf}.
+ *
+ * The FIR delays the signal by {@link kDetFirDelay} samples. The copy is
+ * handed on with an index base that is that much earlier, so every event index
+ * downstream is raw sample time and timestamps do not move when the filter is
+ * toggled. The first {@link kDetWarmUp} filtered samples after a reset are
+ * transient and are dropped, and so are those that would map before sample 0.
+ *
+ * @param x Raw block (read-only).
+ * @param n Sample count.
+ * @param base Absolute source index of {@code x[0]}.
+ * @param d Receives the first usable detector sample.
+ * @param dn Receives the usable sample count (0 inside the warm-up).
+ * @param dbase Receives the raw sample index of {@code d[0]}.
+ */
+void detect_input(const float *x, uint32_t n, uint64_t base, const float **d,
+                  uint32_t *dn, uint64_t *dbase) {
+  if (!g_det_notch_active && !g_det_fir_active) {
+    *d = x;
+    *dn = n;
+    *dbase = base;
+    return;
+  }
+  const float *src = x;
+  if (g_det_notch_active) {
+    arm_biquad_cascade_df1_f32(&g_det_notch, src, g_det_buf, n);
+    src = g_det_buf;
+  }
+  if (g_det_fir_active) {
+    arm_fir_f32(&g_det_fir, src, g_det_buf, n);
+  }
+  const uint32_t delay = g_det_fir_active ? kDetFirDelay : 0u;
+  uint32_t skip = g_det_warm < n ? g_det_warm : n;
+  g_det_warm -= skip;
+  if (base + skip < delay) {
+    skip = static_cast<uint32_t>(delay - base) < n
+               ? static_cast<uint32_t>(delay - base)
+               : n; /* saturate at raw sample 0 */
+  }
+  *d = g_det_buf + skip;
+  *dn = n - skip;
+  *dbase = base + skip - delay;
+}
+
+/**
+ * Analysis path: meters, spectrum (both on the raw block), then the detection
+ * path: {@code detect_filter}, noise floor, the envelope front end and the
  * mechanical tick detector ({@link tick_detect_block}), which feeds the event
- * log and beat analysis through {@link on_tick_event}.
+ * log and beat analysis through {@link push_event}.
  *
  * Does not modify {@code x}. Watch ticks are impulsive: open on a rise above
  * {@code noise * threshold}, close with hysteresis or a max event duration so
- * a too-low threshold cannot latch the detector open forever.
+ * a too-low threshold cannot latch the detector open forever. With
+ * {@code detect_source} = 1 the signal that opens and closes the window (and
+ * whose noise floor sets the threshold) is the 1.5 kHz high-passed envelope
+ * instead of {@code |x|}: mains hum and rumble neither raise the threshold nor
+ * open windows.
  *
  * @param x Float full-scale block (read-only).
  * @param n Sample count.
@@ -398,19 +572,42 @@ void analyze(const float *x, uint32_t n, uint64_t base) {
 
   spectrum_push(x, n);
 
-  if (g_en[DSP_BLOCK_NOISE_FLOOR] || g_en[DSP_BLOCK_EVENT_DETECT] ||
-      g_en[DSP_BLOCK_BEAT_RATE]) {
-    /*
-     * Only adapt noise on quiet blocks. Tick blocks would inflate the floor.
-     * Floor open thr with a multiple of pre-RMS so background never latches.
-     */
-    const float open_guess =
-        fmaxf(g_noise * g_event_threshold, fmaxf(4.f * g_pre_rms_ema, 1e-3f));
-    if (!tick_detect_in_event() && peak < open_guess) {
-      g_noise = 0.995f * g_noise + 0.005f * fmaxf(rms, 1e-7f);
-      if (g_noise < 1e-6f) {
-        g_noise = 1e-6f;
-      }
+  if (!g_en[DSP_BLOCK_NOISE_FLOOR] && !g_en[DSP_BLOCK_EVENT_DETECT] &&
+      !g_en[DSP_BLOCK_BEAT_RATE]) {
+    return;
+  }
+
+  /* Detection input: raw, or the filtered, delay-compensated copy. */
+  const float *d = x;
+  uint32_t dn = n;
+  uint64_t dbase = base;
+  detect_input(x, n, base, &d, &dn, &dbase);
+  if (dn == 0u) {
+    return; /* warm-up of the detection filter */
+  }
+  float dpeak = peak;
+  float drms = rms;
+  if (d != x) {
+    float dpower = 0.f;
+    arm_power_f32(const_cast<float *>(d), dn, &dpower);
+    dpeak = 0.f;
+    for (uint32_t i = 0; i < dn; i++) {
+      dpeak = fmaxf(dpeak, fabsf(d[i]));
+    }
+    drms = sqrtf(dpower / static_cast<float>(dn));
+  }
+  g_det_rms_ema = 0.9f * g_det_rms_ema + 0.1f * drms;
+
+  /*
+   * Only adapt noise on quiet blocks. Tick blocks would inflate the floor.
+   * Floor open thr with a multiple of RMS so background never latches.
+   */
+  const float open_guess =
+      fmaxf(g_noise * g_event_threshold, fmaxf(4.f * g_det_rms_ema, 1e-3f));
+  if (!tick_detect_in_event() && dpeak < open_guess) {
+    g_noise = 0.995f * g_noise + 0.005f * fmaxf(drms, 1e-7f);
+    if (g_noise < 1e-6f) {
+      g_noise = 1e-6f;
     }
   }
 
@@ -418,17 +615,49 @@ void analyze(const float *x, uint32_t n, uint64_t base) {
     return;
   }
 
-  const tick_detect_block_params_t params{
-      fmaxf(g_noise * g_event_threshold, fmaxf(4.f * g_pre_rms_ema, 1e-3f)),
+  /*
+   * Stage B / envelope front end. It runs whenever stage A gates on the
+   * envelope or timingLandmark = drop; before the detector so the ring already
+   * holds the samples of any event that closes in this block.
+   */
+  const bool env_ok =
+      tick_shape_push(d, dn, dbase, g_detect_env ? g_env : nullptr);
+  const bool use_env = g_detect_env && env_ok;
+
+  tick_detect_block_params_t params{
+      fmaxf(g_noise * g_event_threshold, fmaxf(4.f * g_det_rms_ema, 1e-3f)),
       g_noise,
       g_preroll_ms,
       g_tail_ms,
       g_source_hz,
   };
-  /* Stage B envelope ring (timingLandmark = drop); before the detector so the
-   * ring already holds the samples of any event that closes in this block. */
-  tick_shape_push(x, n, base);
-  tick_detect_block(x, n, base, params, push_event);
+  if (use_env) {
+    float mean = 0.f;
+    float epeak = 0.f;
+    for (uint32_t i = 0; i < dn; i++) {
+      mean += g_env[i];
+      epeak = fmaxf(epeak, g_env[i]);
+    }
+    mean /= static_cast<float>(dn);
+    g_env_ema = 0.9f * g_env_ema + 0.1f * mean;
+    const float guess = fmaxf(g_env_noise * g_event_threshold,
+                              fmaxf(4.f * g_env_ema, kEnvOpenFloor));
+    if (!tick_detect_in_event() && epeak < guess) {
+      g_env_noise = 0.995f * g_env_noise + 0.005f * fmaxf(mean, 1e-7f);
+      if (g_env_noise < 1e-6f) {
+        g_env_noise = 1e-6f;
+      }
+    }
+    const float env_open = fmaxf(g_env_noise * g_event_threshold,
+                                 fmaxf(4.f * g_env_ema, kEnvOpenFloor));
+    params.env = g_env;
+    params.env_open = env_open;
+    /* Raw-domain floor of the pulse search: the envelope of noise is about
+     * its mean rectified level, so twice the envelope threshold sits near the
+     * old raw threshold. */
+    params.thr_open = 2.f * env_open;
+  }
+  tick_detect_block(d, dn, dbase, params, push_event);
   beat_analysis_on_block_end();
 }
 
@@ -589,6 +818,9 @@ void dsp_graph_reset_stream(void) {
   g_post_peak = 0.f;
   g_pre_rms_ema = 0.f;
   g_post_rms_ema = 0.f;
+  g_det_rms_ema = 0.f;
+  g_env_noise = 1e-4f;
+  g_env_ema = 0.f;
   g_agc_lin = 1.0f;
   g_gate_lin = 1.0f;
   g_fft_fill = 0;
@@ -598,6 +830,7 @@ void dsp_graph_reset_stream(void) {
   memset(g_bq_state, 0, sizeof(g_bq_state));
   memset(g_notch_state, 0, sizeof(g_notch_state));
   memset(g_fir_state, 0, sizeof(g_fir_state));
+  reset_detect_filter_state();
   quartz_hook_reset_stream();
 }
 
@@ -637,6 +870,13 @@ void dsp_graph_init(void) {
   design_biquad_pair(g_filter);
   design_notch();
   design_fir(g_fir_preset);
+  g_det_notch_hz = 0.f;
+  g_det_preset = DSP_FILTER_WIDE;
+  g_detect_env = kDetectEnvDefault;
+  g_env_noise = 1e-4f;
+  g_env_ema = 0.f;
+  g_det_rms_ema = 0.f;
+  design_detect_filter(false);
   g_rfft_ok = (arm_rfft_fast_init_f32(&g_rfft, kFftN) == ARM_MATH_SUCCESS);
   for (uint32_t k = 0; k < kFftN; k++) {
     g_fft_window[k] = 0.5f - 0.5f * cosf(kTwoPi * static_cast<float>(k) /
@@ -653,6 +893,7 @@ void dsp_graph_init(void) {
   tick_detect_reset();
   tick_shape_configure(g_source_hz);
   tick_shape_reset();
+  tick_shape_set_front_end(g_detect_env);
   beat_analysis_init();
   g_err_count = 0;
   g_err_head = 0;
@@ -673,6 +914,7 @@ void dsp_graph_set_source_rate(uint32_t hz) {
     g_notch_active = false;
   }
   design_fir(g_en[DSP_BLOCK_FIR_BANK] ? g_fir_preset : DSP_FILTER_BYPASS);
+  design_detect_filter(true);
   g_fft_fill = 0;
   tick_shape_configure(hz);
   quartz_hook_set_source_rate(hz);
@@ -764,6 +1006,9 @@ void dsp_graph_watchdog_poll(void) {
   }
   if (g_last_enabled == DSP_BLOCK_NOTCH) {
     g_notch_active = false;
+  }
+  if (g_last_enabled == DSP_BLOCK_DETECT_FILTER) {
+    design_detect_filter(true);
   }
   push_error(g_last_enabled, underrun ? DSP_ERR_UNDERRUN : DSP_ERR_USB_STALL, 0);
   g_watch_cooling = true;
@@ -867,6 +1112,9 @@ bool dsp_graph_set_block_enabled(dsp_block_id_t id, bool on) {
       g_notch_active = false;
     }
   }
+  if (id == DSP_BLOCK_DETECT_FILTER) {
+    design_detect_filter(true);
+  }
   if (id == DSP_BLOCK_SOFT_GATE && on) {
     g_gate_lin = 1.0f;
   }
@@ -955,6 +1203,44 @@ bool dsp_graph_set_param(dsp_block_id_t id, const char *param, float value) {
       g_tail_ms = value;
       return true;
     }
+    if (strcmp(param, "detect_source") == 0 ||
+        strcmp(param, "detectSource") == 0) {
+      if (value != 0.f && value != 1.f) {
+        return false;
+      }
+      const bool env = value == 1.f;
+      if (env != g_detect_env) {
+        g_detect_env = env;
+        tick_shape_set_front_end(env);
+        /* The window in progress is in the old signal's units. */
+        tick_detect_abort_event();
+      }
+      return true;
+    }
+  }
+  if (id == DSP_BLOCK_DETECT_FILTER) {
+    if (strcmp(param, "notch_hz") == 0 || strcmp(param, "notchHz") == 0) {
+      if (value != 0.f && value != 50.f && value != 60.f) {
+        return false;
+      }
+      g_det_notch_hz = value;
+    } else if (strcmp(param, "preset") == 0) {
+      if (value < 0.f || value > static_cast<float>(DSP_FILTER_NARROW)) {
+        return false;
+      }
+      const auto p = static_cast<int>(value);
+      if (static_cast<float>(p) != value) {
+        return false;
+      }
+      g_det_preset = static_cast<dsp_filter_preset_t>(p);
+    } else {
+      return false;
+    }
+    /* Parameters apply while the block is on; stored while it is off. */
+    if (g_en[DSP_BLOCK_DETECT_FILTER]) {
+      design_detect_filter(true);
+    }
+    return true;
   }
   if (id == DSP_BLOCK_BEAT_RATE) {
     return beat_analysis_set_param(param, value);
@@ -1047,6 +1333,22 @@ bool dsp_graph_get_param(dsp_block_id_t id, const char *param, float *out) {
       *out = g_tail_ms;
       return true;
     }
+    if (strcmp(param, "detect_source") == 0 ||
+        strcmp(param, "detectSource") == 0) {
+      *out = g_detect_env ? 1.f : 0.f;
+      return true;
+    }
+  }
+  if (id == DSP_BLOCK_DETECT_FILTER) {
+    if (strcmp(param, "notch_hz") == 0 || strcmp(param, "notchHz") == 0) {
+      *out = g_det_notch_hz;
+      return true;
+    }
+    if (strcmp(param, "preset") == 0) {
+      *out = static_cast<float>(g_det_preset);
+      return true;
+    }
+    return false;
   }
   if (id == DSP_BLOCK_BEAT_RATE) {
     return beat_analysis_get_param(param, out);

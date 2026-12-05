@@ -12,6 +12,20 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstring>
+
+#if defined(__ARM_FEATURE_SIMD32)
+#include <arm_acle.h>
+#endif
+
+#if defined(ARDUINO_ARCH_RP2040)
+#include <pico.h>
+/** Keep correlation code in SRAM to avoid stalls on flash fetches. */
+#define TG_TICK_SHAPE_IN_RAM(name) __no_inline_not_in_flash_func(name)
+#else
+/** Host builds use the default code section. */
+#define TG_TICK_SHAPE_IN_RAM(name) name
+#endif
 
 #ifdef TG_HOST_PROFILE_TICK_SHAPE
 #include "tick_shape_profile.h"
@@ -34,6 +48,8 @@ constexpr uint32_t kPreMs = 20u;
 constexpr uint32_t kPostMs = 8u;
 /** Correlation search either side of the anchor (ms). */
 constexpr uint32_t kSearchMs = 2u;
+/** Minimum unlock-to-drop separation to anchor the match on stage A's drop. */
+constexpr uint32_t kDistinctDropMs = 5u;
 /** Drop estimate region: before the detector's drop estimate (ms). */
 constexpr uint32_t kRegionBeforeMs = 2u;
 /**
@@ -176,7 +192,10 @@ struct Geometry {
 
 Geometry g_geo;
 std::array<Biquad, 2> g_hp;
+/** Stage B measures events ({@link tick_shape_set_enabled}). */
 bool g_enabled = false;
+/** Stage A reads the envelope ({@link tick_shape_set_front_end}). */
+bool g_front_end = false;
 
 std::array<float, kBoxcarMax> g_box{};
 float g_box_sum = 0.f;
@@ -251,14 +270,18 @@ struct Template {
   uint32_t beats = 0;   /**< Beats folded in since the last restart. */
   uint32_t rejects = 0; /**< Consecutive misfits while learning. */
   bool ready = false;   /**< Learned and the landmark found. */
-  int64_t sum = 0;      /**< Sum of {@code v} over the template length. */
+  int32_t sum = 0;      /**< Sum of {@code v} over the template length. */
   int64_t sum_sq = 0;   /**< Sum of squares of {@code v}. */
   float landmark = 0.f; /**< Drop half-height crossing (template index). */
 };
 
 std::array<Template, 2> g_tpl;
 /** Window gathered around the current event (ring copy). */
-std::array<int16_t, kWinCap> g_win{};
+alignas(uint32_t) std::array<int16_t, kWinCap> g_win{};
+/** Even samples of the current window, contiguous for the coarse search. */
+alignas(uint32_t) std::array<int16_t, kWinCap / 2u> g_coarse_win{};
+/** Even samples of the template being matched in the coarse search. */
+alignas(uint32_t) std::array<int16_t, kTplCap / 2u> g_coarse_tpl{};
 tick_shape_stats_t g_stats;
 
 /** Outcome of sliding one template over the window. */
@@ -307,44 +330,135 @@ float parabolic_offset(float ym, float y0, float yp) {
 }
 
 /**
- * Normalised cross-correlation (Pearson) from running sums.
- *
- * @param dot Sum of template times window.
- * @param sw Sum of the window.
- * @param sww Sum of squares of the window.
- * @param st Sum of the template.
- * @param stt Sum of squares of the template.
- * @param m Element count.
- * @return Correlation clamped to 0..1 (0 when either side is flat).
+ * Mean correction {@code a * b / n}, rounded toward zero. Each sum has at
+ * most {@link kTplCap} signed 16-bit samples. On ARM, divide the magnitude
+ * using 32-bit arithmetic, carrying the high digit's remainder into the
+ * low digit when the product needs more than one word.
  */
-float ncc(int64_t dot, int64_t sw, int64_t sww, int64_t st, int64_t stt,
-          int64_t m) {
-  const int64_t num = dot - st * sw / m;
-  const int64_t var_t = stt - st * st / m;
-  const int64_t var_w = sww - sw * sw / m;
-  if (num <= 0 || var_t <= 0 || var_w <= 0) {
-    return 0.f;
+int64_t TG_TICK_SHAPE_IN_RAM(mean_product)(int32_t a, int32_t b, uint32_t n) {
+  const int64_t product = static_cast<int64_t>(a) * b;
+#if defined(__ARM_FEATURE_SIMD32)
+  /** The divisor and a low digit must fit in 32 bits even after the carry. */
+  constexpr uint32_t kDigitBits = 22u;
+  /** Mask for the low digit. */
+  constexpr uint32_t kDigitMask = (1u << kDigitBits) - 1u;
+  static_assert(kTplCap <= (1u << (32u - kDigitBits)),
+                "a remainder followed by a low digit fits in 32 bits");
+  static_assert(uint64_t{kTplCap} * kTplCap * (1ull << 30u) <
+                    (1ull << (32u + kDigitBits)),
+                "the high digit of the largest product fits in 32 bits");
+  static_assert(uint64_t{kTplCap} * 32768u <= INT32_MAX,
+                "sums of signed 16-bit samples fit in 32 bits");
+
+  const bool negative = product < 0;
+  const auto magnitude = static_cast<uint64_t>(negative ? -product : product);
+  const auto low = static_cast<uint32_t>(magnitude);
+  uint64_t quotient = 0;
+  if (magnitude <= UINT32_MAX) {
+    quotient = low / n;
+  } else {
+    const auto high = static_cast<uint32_t>(magnitude >> kDigitBits);
+    const uint32_t high_q = high / n;
+    const uint32_t tail =
+        ((high - high_q * n) << kDigitBits) | (low & kDigitMask);
+    quotient = (static_cast<uint64_t>(high_q) << kDigitBits) + tail / n;
   }
-  const float r =
-      static_cast<float>(num) /
-      std::sqrt(static_cast<float>(var_t) * static_cast<float>(var_w));
-  return std::min(1.f, r);
+  const auto result = static_cast<int64_t>(quotient);
+  return negative ? -result : result;
+#else
+  return product / static_cast<int64_t>(n);
+#endif
+}
+
+/** Sum and sum of squares of a correlation slice. */
+struct Sums {
+  int32_t sum = 0;    /**< Sum of samples. */
+  int64_t sum_sq = 0; /**< Sum of sample squares. */
+
+  /** Slides the slice by one sample. */
+  void slide(int32_t out, int32_t in) {
+    sum += in - out;
+    sum_sq += in * in - out * out;
+  }
+
+  /** Measures a slice before it slides. */
+  static Sums TG_TICK_SHAPE_IN_RAM(measure)(const int16_t *v, uint32_t n) {
+    Sums sums;
+    for (uint32_t i = 0; i < n; i++) {
+      sums.slide(0, v[i]);
+    }
+    return sums;
+  }
+
+  /** Sum of squares after centering, using the integer mean correction. */
+  int64_t centered_sq(uint32_t n) const {
+    return sum_sq - mean_product(sum, sum, n);
+  }
+};
+
+#if defined(__ARM_FEATURE_SIMD32)
+/**
+ * Accumulates two signed products. A lag can offset the window by one
+ * halfword, so the packed load uses {@code memcpy}.
+ */
+inline __attribute__((always_inline)) int64_t dot_pair(const int16_t *t,
+                                                       const int16_t *w,
+                                                       int64_t dot) {
+  int16x2_t a, b;
+  std::memcpy(&a, t, sizeof(a));
+  std::memcpy(&b, w, sizeof(b));
+  return __smlald(a, b, dot);
+}
+#endif
+
+/** Signed 16-bit dot product, accumulated in 64 bits. */
+int64_t TG_TICK_SHAPE_IN_RAM(dot_product)(const int16_t *t, const int16_t *w,
+                                          uint32_t n) {
+  int64_t dot = 0;
+#if defined(__ARM_FEATURE_SIMD32)
+  int64_t alternate = 0;
+  /* Share loop overhead across four pairs, with independent accumulators. */
+  for (; n >= 8u; n -= 8u) {
+    dot = dot_pair(t, w, dot);
+    alternate = dot_pair(t + 2u, w + 2u, alternate);
+    dot = dot_pair(t + 4u, w + 4u, dot);
+    alternate = dot_pair(t + 6u, w + 6u, alternate);
+    t += 8u;
+    w += 8u;
+  }
+  dot += alternate;
+  for (; n >= 2u; n -= 2u) {
+    dot = dot_pair(t, w, dot);
+    t += 2u;
+    w += 2u;
+  }
+#endif
+  for (uint32_t i = 0; i < n; i++) {
+    dot += static_cast<int32_t>(t[i]) * w[i];
+  }
+  return dot;
 }
 
 /**
- * Correlation of the template with the window slice starting at
- * {@code s}, every sample.
+ * Normalised cross-correlation (Pearson) from running sums.
+ *
+ * @param dot Sum of template times window.
+ * @param w Window sums.
+ * @param st Sum of the template.
+ * @param var_t Centered sum of squares of the template, shared by all lags.
+ * @param n Element count.
+ * @return Correlation clamped to 0..1 (0 when either side is flat).
  */
-float ncc_full(const Template &t, uint32_t s) {
-  const int16_t *w = &g_win[s];
-  int64_t dot = 0, sw = 0, sww = 0;
-  for (uint32_t i = 0; i < g_geo.n_tpl; i++) {
-    const int32_t wi = w[i];
-    dot += static_cast<int32_t>(t.v[i]) * wi;
-    sw += wi;
-    sww += wi * wi;
+float TG_TICK_SHAPE_IN_RAM(ncc)(int64_t dot, const Sums &w, int32_t st,
+                                float var_t, uint32_t n) {
+  const int64_t num = dot - mean_product(st, w.sum, n);
+  const int64_t var_w = w.centered_sq(n);
+  if (num <= 0 || var_t <= 0.f || var_w <= 0) {
+    return 0.f;
   }
-  return ncc(dot, sw, sww, t.sum, t.sum_sq, g_geo.n_tpl);
+  const float r =
+      static_cast<float>(num) / std::sqrt(var_t * static_cast<float>(var_w));
+  return std::min(1.f, r);
 }
 
 /**
@@ -353,52 +467,41 @@ float ncc_full(const Template &t, uint32_t s) {
  * the peak lobe), then every lag within 2 of the coarse best at full
  * resolution, then a parabolic vertex.
  *
- * Cost: 49 lags of 336 products (window sums slide) plus 5 lags of 672.
+ * Cost: 49 lags of 336 products plus 5 lags of 672. Window sums slide in
+ * both passes.
  */
-Match match_template(const Template &t) {
+Match TG_TICK_SHAPE_IN_RAM(match_template)(const Template &t) {
   TG_PROFILE_STAGE(match);
   Match m;
   const auto search = static_cast<int32_t>(g_geo.search);
   const uint32_t len = g_geo.n_tpl / 2u;
-  const auto s0 = static_cast<uint32_t>(search); /* window index of lag 0 */
-  int64_t st = 0, stt = 0;
   for (uint32_t i = 0; i < len; i++) {
-    const int32_t ti = t.v[2u * i];
-    st += ti;
-    stt += ti * ti;
+    g_coarse_tpl[i] = t.v[2u * i];
   }
+  const Sums coarse_tpl = Sums::measure(g_coarse_tpl.data(), len);
+  const auto coarse_var = static_cast<float>(coarse_tpl.centered_sq(len));
 
   float best_r = -1.f;
   int32_t best_lag = 0;
-  int64_t sw = 0, sww = 0;
+  Sums coarse_win = Sums::measure(g_coarse_win.data(), len);
   for (int32_t lag = -search; lag <= search; lag += 2) {
-    const auto s = static_cast<uint32_t>(search + lag);
-    const int16_t *w = &g_win[s];
-    int64_t dot = 0;
-    if (lag == -search) {
-      for (uint32_t i = 0; i < len; i++) {
-        const int32_t wi = w[2u * i];
-        dot += static_cast<int32_t>(t.v[2u * i]) * wi;
-        sw += wi;
-        sww += wi * wi;
-      }
-    } else {
-      /* The strided set shifts by one element: drop the first, add one. */
-      const int32_t out = g_win[s - 2u];
-      const int32_t in = w[2u * (len - 1u)];
-      sw += in - out;
-      sww += in * in - out * out;
-      for (uint32_t i = 0; i < len; i++) {
-        dot += static_cast<int32_t>(t.v[2u * i]) * w[2u * i];
-      }
+    const auto s = static_cast<uint32_t>(search + lag) / 2u;
+    if (s > 0u) {
+      coarse_win.slide(g_coarse_win[s - 1u], g_coarse_win[s + len - 1u]);
     }
-    const float r = ncc(dot, sw, sww, st, stt, len);
+    const int64_t dot = dot_product(g_coarse_tpl.data(), &g_coarse_win[s], len);
+    const float r = ncc(dot, coarse_win, coarse_tpl.sum, coarse_var, len);
     if (r > best_r) {
       best_r = r;
       best_lag = lag;
     }
   }
 
+  const uint32_t n = g_geo.n_tpl;
+  const auto full_var =
+      static_cast<float>(Sums{t.sum, t.sum_sq}.centered_sq(n));
+  const int32_t first_lag = std::max(-search, best_lag - 2);
+  Sums full_win = Sums::measure(&g_win[search + first_lag], n);
   std::array<float, 5> fine{};
   int best = -1;
   for (int j = 0; j < 5; j++) {
@@ -407,7 +510,12 @@ Match match_template(const Template &t) {
       fine[static_cast<size_t>(j)] = -1.f;
       continue;
     }
-    const float r = ncc_full(t, s0 + static_cast<uint32_t>(lag));
+    const auto s = static_cast<uint32_t>(search + lag);
+    if (lag > first_lag) {
+      full_win.slide(g_win[s - 1u], g_win[s + n - 1u]);
+    }
+    const int64_t dot = dot_product(t.v.data(), &g_win[s], n);
+    const float r = ncc(dot, full_win, t.sum, full_var, n);
     fine[static_cast<size_t>(j)] = r;
     if (best < 0 || r > fine[static_cast<size_t>(best)]) {
       best = j;
@@ -860,7 +968,7 @@ void tick_shape_forget_templates() {
 }
 
 void tick_shape_set_enabled(bool on) {
-  if (on && !g_enabled) {
+  if (on && !g_enabled && !g_front_end) {
     clear_front_end();
   }
   g_enabled = on;
@@ -868,9 +976,21 @@ void tick_shape_set_enabled(bool on) {
 
 bool tick_shape_enabled() { return g_enabled; }
 
-void tick_shape_push(const float *x, uint32_t n, uint64_t base) {
-  if (!g_enabled || !g_geo.valid) {
-    return;
+void tick_shape_set_front_end(bool on) {
+  if (on && !g_front_end && !g_enabled) {
+    clear_front_end();
+  }
+  g_front_end = on;
+}
+
+bool tick_shape_front_end_running() {
+  return (g_enabled || g_front_end) && g_geo.valid;
+}
+
+bool tick_shape_push(const float *x, uint32_t n, uint64_t base,
+                     float *env_out) {
+  if (!tick_shape_front_end_running()) {
+    return false;
   }
   TG_PROFILE_STAGE(push);
   if (base != g_next_src) {
@@ -880,6 +1000,7 @@ void tick_shape_push(const float *x, uint32_t n, uint64_t base) {
   const uint32_t box = g_geo.boxcar;
   const uint32_t decim = g_geo.decim;
   const float scale = kEnvScale / static_cast<float>(box);
+  const float inv_box = 1.f / static_cast<float>(box);
   for (uint32_t i = 0; i < n; i++) {
     const float a = std::fabs(g_hp[1].step(g_hp[0].step(x[i])));
     g_box_sum += a - g_box[g_box_pos];
@@ -893,6 +1014,10 @@ void tick_shape_push(const float *x, uint32_t n, uint64_t base) {
       }
       g_box_sum = s;
     }
+    if (env_out != nullptr) {
+      /* Full-rate envelope for stage A; the sum can dip below 0 by rounding. */
+      env_out[i] = g_box_sum > 0.f ? g_box_sum * inv_box : 0.f;
+    }
     if (++g_phase == decim) {
       g_phase = 0;
       if (g_total == 0u) {
@@ -904,6 +1029,7 @@ void tick_shape_push(const float *x, uint32_t n, uint64_t base) {
       g_total++;
     }
   }
+  return true;
 }
 
 tick_shape_result_t tick_shape_measure(const dsp_event_t &ev, uint8_t side,
@@ -928,6 +1054,11 @@ tick_shape_result_t tick_shape_measure(const dsp_event_t &ev, uint8_t side,
     g_stats.out_of_ring++;
     return res;
   }
+  /* When stage A separates the drop from the unlock, centre the match on
+   * that pulse. A clipped drop can have several strong lobes a few ms apart. */
+  if (ev.lift_samples > ms_to_samples(kDistinctDropMs, g_geo.source_hz)) {
+    anchor = std::llround(e_seed_d);
+  }
 
   /* Window: template span plus the search either side, around the anchor. */
   const uint32_t win_len = g_geo.n_tpl + 2u * g_geo.search;
@@ -938,29 +1069,31 @@ tick_shape_result_t tick_shape_measure(const dsp_event_t &ev, uint8_t side,
     return res;
   }
 
-  Match m;
+  for (uint32_t i = 0; i < win_len / 2u; i++) {
+    g_coarse_win[i] = g_win[2u * i];
+  }
+
+  std::array<Match, 2> candidates{};
   if (detect_side) {
     /* Templates with enough beats compete; one that fits wins. With a single
      * candidate that does not fit, the beat belongs to the other side. */
     uint32_t usable = 0;
     float best = -1.f;
     uint8_t best_side = res.side;
-    Match best_match;
     for (uint8_t s = 0; s < 2u; s++) {
       if (g_tpl[s].beats < kAutoMinBeats) {
         continue;
       }
       usable++;
       const Match cand = match_template(g_tpl[s]);
+      candidates[s] = cand;
       if (cand.ok && cand.quality > best) {
         best = cand.quality;
         best_side = s;
-        best_match = cand;
       }
     }
     if (best >= TICK_SHAPE_QUALITY_MIN) {
       res.side = best_side;
-      m = best_match;
     } else if (usable == 1u) {
       res.side = static_cast<uint8_t>(best_side ^ 1u);
     }
@@ -972,9 +1105,8 @@ tick_shape_result_t tick_shape_measure(const dsp_event_t &ev, uint8_t side,
     g_stats.learning++;
     return res;
   }
-  if (!m.ok) {
-    m = match_template(t);
-  }
+  const Match m = detect_side && t.beats >= kAutoMinBeats ? candidates[res.side]
+                                                          : match_template(t);
   res.quality = m.quality;
   if (!m.ok || m.quality < TICK_SHAPE_QUALITY_MIN) {
     g_stats.low_quality++;

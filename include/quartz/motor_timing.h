@@ -48,6 +48,26 @@ inline constexpr std::array<double, 8> kAllowedStepS = {1.0,  2.0,  2.5,  5.0,
  * before thresholding (handoff §4, §8 "Hum"). */
 inline constexpr double kMotorHighpassHz = 400.0;
 
+/** Filter settling skipped before noise calibration (s): the 400 Hz
+ * high-pass (and the 15 kHz low-pass) decay by e^-20 in 20 ms. */
+inline constexpr double kDefaultSettleS = 0.02;
+
+/** Shortest settling with the notch on (s); the notch adds 10 time
+ * constants, {@code 10·Q/(π·f0)}, when that is longer. Without it the
+ * notch's start-up ringing produced a false pulse on the reference vectors
+ * (quartz pickup filter spec). */
+inline constexpr double kNotchSettleMinS = 0.05;
+
+/**
+ * Settling the detector needs behind a motor filter.
+ *
+ * @param notch_hz Notch centre (Hz); 0 = no notch.
+ * @param notch_q Notch Q.
+ * @return {@link kDefaultSettleS} without a notch, otherwise
+ *         {@code max(kNotchSettleMinS, 10·Q/(π·f0))}.
+ */
+[[nodiscard]] double motor_settle_s(double notch_hz, double notch_q) noexcept;
+
 /** Samples of history kept before the first over-threshold sample. Covers
  * the 0.2 ms xcorr pre-window at 96 kHz (19 samples) plus room for the
  * threshold method to walk back down the leading edge. */
@@ -55,7 +75,11 @@ inline constexpr uint32_t kPulsePreHistory = 64u;
 
 /** Capacity of a captured leading-edge window (samples); a power of two so
  * the detector's history ring can be indexed with a mask. */
-inline constexpr std::size_t kPulseWindowCap = 128u;
+inline constexpr std::size_t kPulseWindowCap = 256u;
+
+/** How far after the onset the second lobe is searched (s): the bench
+ * watch's second lobe peaks 0.31-0.35 ms after the onset. */
+inline constexpr double kLobe2SearchS = 0.45e-3;
 
 /**
  * Sample counts derived from the sample rate, each matching the reference's
@@ -71,22 +95,31 @@ struct PulseGeometry {
                                  start before the peak. */
   uint32_t post = 0;        /**< {@code round(0.3e-3·fs)}: xcorr window
                                  length after the peak. */
+  uint32_t lobe2_len = 0;   /**< {@code int(kLobe2SearchS·fs) + 2}: samples
+                                 from {@code i_first} searched for the
+                                 second lobe. */
   uint32_t after = 0;       /**< Samples after {@code i_first} a window must
-                                 reach: {@code peak_len - 1 + post}. */
+                                 reach: {@code max(peak_len, lobe2_len) - 1 +
+                                 post}. */
   uint32_t window_len = 0;  /**< {@code kPulsePreHistory + after + 1}. */
-  uint32_t settle = 0;      /**< High-pass settling skipped at start. */
+  uint32_t settle = 0;      /**< Filter settling skipped at start. */
   uint32_t noise_block = 0; /**< Samples per noise sub-block (10 ms). */
   uint32_t burst_gap = 0;   /**< Quiet run that separates bursts (2 ms). */
+  uint32_t spike_max = 0;   /**< Longest group (samples, 2 ms) that a
+                                 restart may replace: a brief spike, not a
+                                 ringing drive pulse. */
   uint32_t max_drive = 0;   /**< Longest drive pulse (20 ms). */
 
   /**
    * @param fs_hz Sample rate (Hz), at most {@link kMaxSampleRateHz}.
    * @param gap_s Group gap (s), 0.05 in the reference.
+   * @param settle_s Filter settling skipped at start (s), > 0.
    * @return The geometry, or {@code std::nullopt} if the window would not
    *         fit {@link kPulseWindowCap}.
    */
   [[nodiscard]] static std::optional<PulseGeometry>
-  for_rate(uint32_t fs_hz, double gap_s) noexcept;
+  for_rate(uint32_t fs_hz, double gap_s,
+           double settle_s = kDefaultSettleS) noexcept;
 };
 
 /**
@@ -103,6 +136,12 @@ struct PulseWindow {
                              samples from {@code i_first} (absolute). */
   int8_t polarity = 0;  /**< sign(y[i_peak]). */
   float peak = 0.f;     /**< |y[i_peak]| (codes). */
+  float lobe1_peak = 0.f; /**< max |y| of the first lobe (from the onset to
+                               the first sign change). */
+  uint64_t i_peak2 = 0;   /**< argmax |y| of the second lobe (after the
+                               first sign change, up to the next one or
+                               lobe2_len samples from the onset). */
+  float peak2 = 0.f;      /**< |y[i_peak2]|; 0 = no second lobe. */
 };
 
 /**
@@ -131,7 +170,8 @@ struct PulseWindow {
  * quiet samples only: samples over threshold and samples inside an open
  * group never feed it, so pulses do not inflate their own threshold.
  *
- * Start-up: the first 20 ms are skipped while the high-pass settles, then
+ * Start-up: the first 20 ms (longer with a notch, {@link motor_settle_s})
+ * are skipped while the front-end filter settles, then
  * the median of eight 10 ms sub-block means seeds sigma (the median keeps a
  * pulse in that window from biasing it). Detection is armed after these
  * 100 ms; a pulse inside the first 120 ms of a stream is not detected.
@@ -150,6 +190,16 @@ public:
   struct Config {
     float k_sigma = 8.0f; /**< Threshold in noise sigmas. */
     double gap_s = 0.05;  /**< Group gap (s). */
+    /** Settling skipped at start (s); MotorTiming sets it from its filter
+     * ({@link motor_settle_s}). */
+    double settle_s = kDefaultSettleS;
+    /** Group restart (0 = off, as in the reference): a new burst inside an
+     * open group, after a quiet run, whose |y| exceeds this many times the
+     * group's captured peak closes the group and starts a new pulse. With
+     * the pulse gate on, MotorTiming sets it to 1/gate_ratio, so a small
+     * spike just before a drive pulse cannot swallow the pulse into its
+     * own (dropped) group. */
+    float restart_ratio = 0.f;
   };
 
   /** What {@link process} stopped for. */
@@ -202,6 +252,9 @@ public:
 
   /** @return Current noise sigma estimate (codes), 0 before calibration. */
   [[nodiscard]] float noise_sigma() const noexcept;
+
+  /** @return Absolute index of the next sample to be consumed. */
+  [[nodiscard]] uint64_t next_index() const noexcept { return next_index_; }
 
   /** @return Current threshold (codes), 0 before calibration. */
   [[nodiscard]] float threshold() const noexcept { return thr_; }
@@ -264,6 +317,11 @@ private:
   bool group_clipped_ = false; /**< A raw code railed in the group. */
   uint8_t extras_ = 0;         /**< Extra bursts in the group. */
   uint64_t i_first_ = 0;       /**< Group onset (absolute). */
+  uint64_t burst_start_ = 0;   /**< Onset of the group's latest burst. */
+  float grp_peak_ = 0.f;       /**< max |y| of the open group so far. */
+  float burst_ref_ = 0.f;      /**< grp_peak_ when the latest burst began. */
+  uint64_t burst_ref_span_ = 0; /**< Group span (samples) when it began. */
+  bool burst_after_gap_ = false; /**< It began after a burst_gap quiet run. */
   uint64_t last_over_ = 0;     /**< Latest over-threshold sample. */
   PulseWindow window_{};       /**< Last captured window. */
 };
@@ -285,14 +343,21 @@ private:
  * {@code R = S·conj(T)} of both segments zero-padded to
  * {@code m = 2^ceil(log2(2n))} points is inverse-transformed at 64x
  * oversampling (band-limited interpolation of the correlation), the maximum
- * is located and refined with a parabola. Implementation: the forward
- * transforms are CMSIS {@code arm_rfft_fast_f32} at 512 points (every
- * {@code 512/m}-th bin of the zero-padded 512-point transform is the
- * {@code m}-point bin); a CMSIS inverse 512-point transform of R gives the
- * correlation on a 1/8-sample grid, whose maximum is then refined on the
- * exact 1/64-sample grid by evaluating the same trigonometric polynomial
- * directly at the few points around it. The result equals the reference's
- * 4096-point inverse transform at those points, without a 4096-point table.
+ * is located and refined with a parabola. Implementation: direct m-point
+ * DFTs with a twiddle table (m = 64 at 48 kHz; tens of µs, where a
+ * zero-padded 512-point FFT costs 0.27 ms on the M33): the forward ones give
+ * the reference's rfft(seg, m) bins, the inverse one the correlation at
+ * integer lags, whose maximum is refined on the 1/8 and then the exact
+ * 1/64-sample grid by evaluating the same trigonometric polynomial directly
+ * at a few points. The result equals the reference's (m·64)-point inverse
+ * transform at those points, without that table.
+ *
+ * Precision: all per-pulse arithmetic is float32 (the M33 FPU is
+ * single-precision; double, sin and cos in software cost several ms per
+ * pulse and, while the template forms, 15-20 ms, longer than a 5 ms capture
+ * block). Only the final parabola and lag are double, a handful of
+ * operations. Lags match the double implementation to ~1e-4 sample
+ * (tests/test_quartz_units.cpp).
  */
 class XcorrTimestamper {
 public:
@@ -300,8 +365,8 @@ public:
   static constexpr std::size_t kTemplatePulses = 4u;
   /** Longest segment: 0.2 + 0.3 ms at 96 kHz is 48 samples. */
   static constexpr std::size_t kSegCap = 64u;
-  /** CMSIS real FFT length (the vendored tables are for 512). */
-  static constexpr std::size_t kFftLen = 512u;
+  /** Largest correlation length m. */
+  static constexpr std::size_t kMaxM = 128u;
   /** Oversampling of the correlation, {@code up} in the reference. */
   static constexpr uint32_t kUpsample = 64u;
   /** Most cross-spectrum bins kept: {@code m/2 + 1} for m = 128. */
@@ -390,11 +455,6 @@ private:
     float re; /**< Real part. */
     float im; /**< Imaginary part. */
   };
-  /** A complex value as two doubles (cross-spectrum, twiddles). */
-  struct BinD {
-    double re; /**< Real part. */
-    double im; /**< Imaginary part. */
-  };
 
   /** Rebuilds the template from the pending segments (mean, then two
    * re-align passes) and re-times them. */
@@ -402,6 +462,25 @@ private:
 
   /** Installs a template and caches its spectrum. */
   void set_template(const float *tmpl) noexcept;
+
+  /** n-point DFT bins 0..n/2 of a segment (for {@link fractional_shift}). */
+  void n_spectrum(const float *seg,
+                  std::array<BinF, kSegCap / 2u + 1u> &x) const noexcept;
+
+  /** The inverse half of {@link fractional_shift}, from n-point bins. */
+  void shift_spectrum(const std::array<BinF, kSegCap / 2u + 1u> &x,
+                      double lag, float *out) const noexcept;
+
+  /**
+   * {@link lag} of a segment whose spectrum is already known.
+   *
+   * @param seg Segment of {@code seg_len} samples.
+   * @param s Its spectrum ({@link spectrum}).
+   * @return Lag in samples.
+   */
+  [[nodiscard]] double lag_with_spectrum(const float *seg,
+                                         const std::array<BinF, kMaxBins> &s)
+      noexcept;
 
   /**
    * m-point spectrum (bins 0..m/2) of a zero-padded segment via the
@@ -420,22 +499,26 @@ private:
    * @param q Fine-grid index (taken modulo N).
    * @return Unscaled correlation value.
    */
-  [[nodiscard]] double fine_correlation(const std::array<BinD, kMaxBins> &r,
-                                        int64_t q) const noexcept;
+  [[nodiscard]] float fine_correlation(const std::array<BinF, kMaxBins> &r,
+                                       int64_t q) const noexcept;
 
-  arm_rfft_fast_instance_f32 rfft_{};    /**< CMSIS 512-point real FFT. */
-  std::array<float, kFftLen> fft_in_{};  /**< FFT input (scratch). */
-  std::array<float, kFftLen> fft_out_{}; /**< FFT output (scratch). */
+  /** cos/sin(2π·k/m), k < m, for the m-point DFTs. */
+  std::array<BinF, kMaxM> twiddle_m_{};
   /** cos/sin(2π·t/n), t < n, for the n-point shift DFT. */
-  std::array<BinD, kSegCap> twiddle_{};
+  std::array<BinF, kSegCap> twiddle_{};
   std::size_t n_ = 0;      /**< Segment length. */
   std::size_t m_ = 0;      /**< Zero-padded correlation length. */
-  std::size_t stride_ = 0; /**< 512 / m. */
 
   /** Segments of the pulses averaged into the template so far. */
   std::array<std::array<float, kSegCap>, kTemplatePulses> pending_{};
   std::array<double, kTemplatePulses> pending_start_{}; /**< Seg starts. */
   std::array<double, kTemplatePulses> pending_lag_{};   /**< Their lags. */
+  /** Spectra of the pending segments (they do not change while the
+   * template is rebuilt, only the template does). */
+  std::array<std::array<BinF, kMaxBins>, kTemplatePulses> pending_spec_{};
+  /** Their n-point spectra, for the re-alignment shifts. */
+  std::array<std::array<BinF, kSegCap / 2u + 1u>, kTemplatePulses>
+      pending_nspec_{};
   std::size_t pending_count_ = 0;                       /**< Pending pulses. */
   bool fixed_ = false;                                  /**< Template fixed. */
 
@@ -723,13 +806,18 @@ private:
     bool have_prev = false;  /**< A previous pulse exists. */
     double prev_t = 0.0;     /**< Previous pulse time (s). */
     double prev_n = 0.0;     /**< Previous pulse step number. */
+    int8_t prev_pol = 0;     /**< Previous pulse polarity. */
     uint32_t intervals = 0;  /**< Intervals ingested since restart. */
     double frozen_med = 0.0; /**< Median per-step interval of the first
                                   kEventWindow intervals (s). */
+    double frozen_d = 0.0;   /**< Polarity offset of the same intervals (s);
+                                  see interval_model(). */
     std::size_t frozen_count = 0; /**< Intervals behind frozen_med. */
     std::array<float, kEventWindow> win_ratio{}; /**< Per-step interval -
                                                       step (s). */
     std::array<float, kEventWindow> win_iv{};    /**< Raw intervals (s). */
+    std::array<int8_t, kEventWindow> win_tr{};   /**< Polarity transition
+                                                      (pol[k+1]-pol[k])/2. */
     std::size_t win_head = 0;                    /**< Next ring slot. */
     std::size_t win_n = 0;                       /**< Valid ring entries. */
     Moments open{};                   /**< Open segment's raw moments. */
@@ -810,15 +898,111 @@ private:
  * {@link process}; read the rate with {@link solve} whenever needed (a
  * provisional rate exists from the third pulse). Calibration is not applied:
  * pass the result through {@link apply_timebase_ppm}.
+ *
+ * Pulse gate ({@code Config::gate_ratio} > 0). A stepper's drive pulses have
+ * nearly the same peak every step, so a detected "pulse" far smaller than
+ * the typical one is interference (on the bench: a 2.5 Hz train of spikes
+ * at 8-21 sigma beside real pulses at 150-225 sigma), and one of them
+ * reaches the fit as a false inhibition jump. The gate drops a pulse whose
+ * peak is below {@code gate_ratio} x the reference:
+ *  - warm-up: candidates are held from the first one for
+ *    {@link kGateWarmupS} of signal (or {@link kGateHoldMax} candidates);
+ *    the reference is the largest held peak, so a spike before the first
+ *    real pulse cannot become it. The held pulses are then accepted or
+ *    dropped in order, the accepted ones released one per 256-sample chunk
+ *    so their timestamp work is spread out (reporting starts up to 2.5 s
+ *    later);
+ *  - then the reference is the median of the last {@link kGateRefPulses}
+ *    accepted peaks. A pulse above reference / gate_ratio resets it (the
+ *    watch was moved closer); {@link kGateResetRejects} drops in a row make
+ *    their peaks the reference (it was moved away);
+ *  - a dropped pulse's group close is ignored, so it adds no extras or clip
+ *    count. {@link gated_pulses} counts the drops;
+ *  - the detector restarts a group when, after at least one quiet sample, a
+ *    burst exceeds 1/gate_ratio x the group's peak so far: a spike just
+ *    before a drive pulse (on the bench 0.3 ms) cannot take its timing.
+ * Limit: with a step longer than the warm-up (20 s, 60 s) and spikes
+ * present, the warm-up may see only spikes; the first real pulse then
+ * resets the reference, but spikes already accepted stay in the fit
+ * (restart the measurement).
  */
 class MotorTiming {
 public:
+  /**
+   * Which feature of a drive pulse is timed.
+   *
+   * The reference takes the largest sample within 0.3 ms of the onset. A
+   * drive pulse with lobes of alternating sign whose second lobe peaks near
+   * 0.3 ms (the bench watch: ±1.45 M at 0.07 ms, ∓2.5 M at 0.31-0.35 ms)
+   * makes that pick flip between the lobes from pulse to pulse: the pulse
+   * gets the wrong polarity, is timed ~0.3 ms early, and the fit sees false
+   * inhibition jumps.
+   */
+  enum class LobeSelect : uint8_t {
+    kReference, /**< The reference's 0.3 ms peak search. */
+    kSecond,    /**< Always the second lobe when there is one. */
+    /** Decided once per measurement at the end of the pulse-gate warm-up:
+     * the second lobe when the held pulses' median second/first lobe peak
+     * ratio is at least {@link kSecondLobeRatio} (the bench watch: ~1.7),
+     * else the reference. One choice for the whole measurement, so every
+     * pulse is timed on the same feature. Needs the gate (reference
+     * without it). Chopped drive pulses (the handoff vectors) have a
+     * median ratio below 0.65, even where a few pulses reach 1.37. */
+    kAuto,
+  };
+
+  /** Second/first lobe ratio at which kAuto times the second lobe. */
+  static constexpr float kSecondLobeRatio = 1.5f;
+
   /** Pipeline parameters. */
   struct Config {
     TimestampMethod method = TimestampMethod::kThreshold; /**< Edge method. */
-    PulseDetector::Config detector{}; /**< Detection parameters. */
+    PulseDetector::Config detector{}; /**< Detection parameters; its
+                                           settle_s is replaced by
+                                           motor_settle_s(filter). */
     MotorRateFit::Config fit{};       /**< Fit parameters. */
+    /** Front end: HP4 at {@link kMotorHighpassHz}, optional LP8 and notch
+     * (both off by default, as in the reference). */
+    MotorFilterConfig filter{kMotorHighpassHz, 0.0, 0.0, 20.0};
+    /** Pulse gate: a detected pulse whose peak is below this fraction of
+     * the recent typical peak is dropped (0 = off, as in the reference).
+     * See {@link MotorTiming} "Pulse gate". */
+    float gate_ratio = 0.f;
+    /** Which lobe of a drive pulse is timed. See {@link LobeSelect}. */
+    LobeSelect lobe = LobeSelect::kReference;
   };
+
+  /** Pulse gate warm-up: candidates are held this long after the first
+   * one (s) before the reference peak is chosen. Covers two pulses of a
+   * 1 s or 2 s stepper. */
+  static constexpr double kGateWarmupS = 2.5;
+  /** Most candidates held during the warm-up; the warm-up ends early when
+   * this many arrive. */
+  static constexpr std::size_t kGateHoldMax = 12u;
+  /** Accepted peaks whose median is the gate reference. */
+  static constexpr std::size_t kGateRefPulses = 8u;
+  /** Consecutive rejections after which the rejected peaks become the
+   * reference (the signal really got weaker, e.g. the watch moved). */
+  static constexpr std::size_t kGateResetRejects = 8u;
+
+  /** Step grid (gate on only): every allowed step is a multiple of this
+   * (s); slots of the learning grid are this far apart. */
+  static constexpr double kGridUnitS = 0.5;
+  /** Slot half-width while learning (s): rate error over a 60 s step plus
+   * timestamp jitter, far below the 0.2 s interference spacing seen. */
+  static constexpr double kGridCoarseTolS = 25e-3;
+  /** Tolerance once the grid is known (s): covers inhibition jumps (at
+   * most ~1 ms) with margin. */
+  static constexpr double kGridFineTolS = 3e-3;
+  /** Closed slots, on one allowed step, that fix the grid. */
+  static constexpr std::size_t kGridLearnSlots = 3u;
+  /** Candidates kept while learning (when full, the weakest goes, so
+   * interference leaves first and the anchor never does). */
+  static constexpr std::size_t kGridCandMax = 32u;
+  /** Signal time without an on-grid pulse after which the grid is assumed
+   * lost and a new measurement is requested (steps, and at least s). */
+  static constexpr double kGridLostSteps = 6.0;
+  static constexpr double kGridLostMinS = 10.0;
 
   /** Recent pulses kept for display. */
   static constexpr std::size_t kRecentPulses = 16u;
@@ -882,22 +1066,118 @@ public:
   /** @return The detector (noise sigma, threshold, geometry). */
   [[nodiscard]] const PulseDetector &detector() const noexcept { return det_; }
 
+  /** @return The front-end filter in use. */
+  [[nodiscard]] const MotorFilter &filter() const noexcept { return filt_; }
+
   /** @return {@code true} if any raw code has hit the rail since reset. */
   [[nodiscard]] bool clipped() const noexcept { return clipped_; }
 
+  /** @return Detected pulses the gate dropped since reset (on amplitude
+   * or off the step grid). */
+  [[nodiscard]] uint32_t gated_pulses() const noexcept { return gated_; }
+
+  /** @return Pulses the step grid dropped since reset (part of
+   * {@link gated_pulses}). */
+  [[nodiscard]] uint32_t off_grid_pulses() const noexcept { return off_grid_; }
+
+  /** @return true once: the step grid was lost (no on-grid pulse for
+   * kGridLostSteps steps while pulses kept coming), so the owner should
+   * start a new measurement. Clears the request. */
+  [[nodiscard]] bool take_relock() noexcept {
+    const bool r = relock_;
+    relock_ = false;
+    return r;
+  }
+
+  /** @return Pulses held by the gate warm-up, not yet accepted. */
+  [[nodiscard]] std::size_t gate_held() const noexcept { return held_n_; }
+
+  /** @return The second lobe is being timed (kSecond, or kAuto decided). */
+  [[nodiscard]] bool second_lobe() const noexcept { return use_second_; }
+
 private:
-  /** Handles a captured leading-edge window. */
+  /** What happened to the most recent detected pulse (for its close). */
+  enum class LastPulse : uint8_t {
+    kNone,
+    kAccepted,
+    kHeld,
+    kRejected,
+    kLearning /**< A step-grid candidate (its close is kept with it). */
+  };
+
+  /** A step-grid learning candidate: everything needed to time it and put
+   * it in the fit later (about 330 bytes, not a whole window). */
+  struct GridCand {
+    PulseInfo info{};  /**< Threshold time in t_samples; sequence unset. */
+    std::array<float, XcorrTimestamper::kSegCap> seg{}; /**< pol·y segment. */
+    double seg_start = 0.0;         /**< Absolute index of seg[0]. */
+    bool closed = false;            /**< Its group has closed. */
+    PulseDetector::Event close{};   /**< The close event. */
+  };
+
+  /** A pulse held by the gate warm-up, with its close if it came. */
+  struct HeldPulse {
+    PulseWindow w{};                /**< Captured window. */
+    bool closed = false;            /**< Its group has closed. */
+    PulseDetector::Event close{};   /**< The close event. */
+  };
+
+  /** Handles a captured leading-edge window (gate first). */
   void on_window(const PulseWindow &w) noexcept;
+
+  /** Times a pulse and adds it to the fit and the history. */
+  /** Times a window and, past the step grid (gate on only), puts it in the
+   * fit.
+   * @param close Its group's close if that already came (held pulses).
+   * @return kAccepted (in the fit), kRejected (off the grid) or kLearning
+   *         (held as a grid candidate). */
+  LastPulse accept_window(const PulseWindow &w_in,
+                          const PulseDetector::Event *close) noexcept;
+  /** Puts a candidate in the fit and the pulse log (xcorr timing here). */
+  void commit(const GridCand &c) noexcept;
+  /** Fixed-grid test of a pulse at {@code t} (samples); advances the grid
+   * when it passes. @return true if the pulse is on the grid. */
+  bool on_grid(double t) noexcept;
+  /** Learning: adds a candidate (the weakest goes when full). */
+  void add_candidate(const GridCand &c) noexcept;
+  /** Learning: fixes the grid if enough slots closed by {@code now}
+   * (samples) agree on one allowed step, then commits their pulses and
+   * tests the later candidates on the fixed grid.
+   * @return The newest candidate's fate: kLearning while still learning,
+   *         else kAccepted or kRejected. */
+  LastPulse try_learn(double now) noexcept;
 
   /** Handles a group close. */
   void on_group_closed(const PulseDetector::Event &ev) noexcept;
+
+  /** Applies a close to the most recent accepted pulse. */
+  void apply_close(const PulseDetector::Event &ev) noexcept;
+
+  /** Ends the gate warm-up: chooses the reference, accepts or drops each
+   * held pulse in order. */
+  void finish_gate_warmup() noexcept;
+
+  /** Records a dropped pulse. */
+  void reject_pulse(float peak) noexcept;
+
+  /** Appends a pulse to the hold queue. */
+  void hold(const PulseWindow &w) noexcept;
+
+  /** Accepts the oldest held pulse (after the warm-up). */
+  void release_held() noexcept;
+
+  /** @return The gate reference: median of the accepted peaks. */
+  [[nodiscard]] float gate_reference() const noexcept;
+
+  /** Adds an accepted peak to the reference ring. */
+  void note_accepted_peak(float peak) noexcept;
 
   /** @param seq Pulse sequence number. @return Its history entry or null. */
   PulseInfo *find_recent(uint32_t seq) noexcept;
 
   Config cfg_{};                    /**< Parameters. */
   uint32_t fs_hz_ = 0;              /**< Sample rate; 0 = unconfigured. */
-  Highpass4 hpf_;                   /**< 400 Hz high-pass. */
+  MotorFilter filt_;                /**< HP4 + optional LP8 and notch. */
   PulseDetector det_;               /**< Streaming detector. */
   XcorrTimestamper xcorr_;          /**< Template correlator. */
   MotorRateFit fit_;                /**< Pulse store and solver. */
@@ -907,6 +1187,30 @@ private:
   uint32_t extras_ = 0;         /**< Extra bursts since reset. */
   uint32_t clipped_pulses_ = 0; /**< Clipped pulses since reset. */
   bool clipped_ = false;        /**< Any railed code since reset. */
+
+  // Pulse gate.
+  std::array<HeldPulse, kGateHoldMax> held_{}; /**< Warm-up hold. */
+  std::size_t held_n_ = 0;                     /**< Held pulses. */
+  bool gate_ready_ = false;                    /**< Warm-up done. */
+  std::array<float, kGateRefPulses> ref_peaks_{}; /**< Accepted peaks. */
+  std::size_t ref_n_ = 0;                         /**< Valid entries. */
+  std::size_t ref_head_ = 0;                      /**< Next slot. */
+  std::array<float, kGateResetRejects> rej_peaks_{}; /**< Run of drops. */
+  std::size_t rej_run_ = 0;                          /**< Its length. */
+  uint32_t gated_ = 0;                               /**< Dropped pulses. */
+  uint32_t off_grid_ = 0;      /**< Pulses the step grid dropped. */
+  uint32_t grid_n_ = 0;        /**< Pulses on the grid since reset. */
+  double grid_first_t_ = 0.0;  /**< First grid pulse (samples). */
+  double grid_last_t_ = 0.0;   /**< Latest grid pulse (samples). */
+  double grid_step_ = 0.0;     /**< Step once learnt (samples), else 0
+                                    (learning). */
+  double grid_k_ = 0.0;        /**< Steps from the first to the latest. */
+  std::array<GridCand, kGridCandMax> cand_{}; /**< Learning candidates, in
+                                                   time order. */
+  std::size_t cand_n_ = 0;                    /**< Valid entries of cand_. */
+  bool relock_ = false;        /**< Grid lost: new measurement wanted. */
+  bool use_second_ = false; /**< Time the second lobe (see LobeSelect). */
+  LastPulse last_ = LastPulse::kNone; /**< Fate of the latest pulse. */
 };
 
 } // namespace quartz

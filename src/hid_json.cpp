@@ -83,6 +83,7 @@ void u64_dec(uint64_t v, char (&out)[24]) noexcept {
       "\"jumpLastUs\":%.6g,\"jumpLastN\":%lu,\"jumpMeanUs\":%.6g,"
       "\"jumpMeanN\":%lu,\"residualRmsUs\":%.6g,\"polarityOffsetUs\":%.6g,"
       "\"clipped\":%s,\"clippedPulses\":%lu,\"extraPulses\":%lu,"
+      "\"gatedPulses\":%lu,\"secondLobe\":%s,"
       "\"noiseSigma\":%.6g,\"threshold\":%.6g,\"peakSnr\":%.6g,"
       "\"hintWeakSignal\":%s,\"hintClipped\":%s,\"noJumpSpanS\":%.6g,"
       "\"jumpThresholdUs\":%.6g,\"rebuilding\":%s}",
@@ -98,7 +99,9 @@ void u64_dec(uint64_t v, char (&out)[24]) noexcept {
       static_cast<unsigned long>(m.jump_mean_n), num(m.residual_rms_us),
       num(m.polarity_offset_us), jbool(m.clipped),
       static_cast<unsigned long>(m.clipped_pulses),
-      static_cast<unsigned long>(m.extra_pulses), num(m.noise_sigma),
+      static_cast<unsigned long>(m.extra_pulses),
+      static_cast<unsigned long>(m.gated_pulses), jbool(m.second_lobe),
+      num(m.noise_sigma),
       num(m.threshold), num(m.peak_snr), jbool(m.hint_weak_signal),
       jbool(m.hint_clipped), num(m.no_jump_span_s), num(m.jump_threshold_us),
       jbool(m.rebuilding));
@@ -186,10 +189,14 @@ int encode_quartz_settings(char *dst, std::size_t dstlen, int off,
                            const dsp_quartz_t &q) {
   return appendf(dst, dstlen, off,
                  "{\"mode\":\"%s\",\"gateS\":%.6g,\"forkHz\":%.6g,"
-                 "\"tsMethod\":\"%s\",\"kSigma\":%.6g}",
+                 "\"tsMethod\":\"%s\",\"kSigma\":%.6g,\"lpfHz\":%.6g,"
+                 "\"notchHz\":%.6g,\"notchQ\":%.6g,\"pulseGate\":%.6g,"
+                 "\"runMode\":\"%s\"}",
                  control_api_quartz_mode_name(q.mode), num(q.gate_s),
                  num(q.fork_hz), control_api_quartz_ts_method_name(q.ts_method),
-                 num(q.k_sigma));
+                 num(q.k_sigma), num(q.lpf_hz), num(q.notch_hz),
+                 num(q.notch_q), num(q.pulse_gate),
+                 control_api_quartz_run_mode_name(q.run_mode));
 }
 
 int encode_quartz(char *dst, std::size_t dstlen, int off,
@@ -204,7 +211,10 @@ int encode_quartz(char *dst, std::size_t dstlen, int off,
       "{\"mode\":\"%s\",\"state\":\"%s\",\"analysis\":\"%s\","
       "\"measurementId\":%lu,\"reason\":\"%s\",\"sourceHz\":%lu,"
       "\"timebaseOk\":%s,\"elapsedS\":%.7g,\"gateS\":%.6g,\"forkHz\":%.6g,"
-      "\"tsMethod\":\"%s\",\"kSigma\":%.6g,\"sampleLossRestarts\":%lu,"
+      "\"tsMethod\":\"%s\",\"kSigma\":%.6g,"
+      "\"filter\":{\"on\":%s,\"hpHz\":400,\"lpfHz\":%.6g,\"notchHz\":%.6g,"
+      "\"notchQ\":%.6g},\"pulseGate\":%.6g,\"runMode\":\"%s\","
+      "\"completedRuns\":%lu,\"headline\":\"%s\",\"sampleLossRestarts\":%lu,"
       "\"rateSDay\":%.6g,\"rateValid\":%s,\"calPpm\":%.6g,"
       "\"calSource\":\"%s\",\"calibrated\":%s,\"motor\":",
       control_api_quartz_mode_name(q.mode),
@@ -213,6 +223,10 @@ int encode_quartz(char *dst, std::size_t dstlen, int off,
       static_cast<unsigned long>(q.source_hz), jbool(q.timebase_ok),
       num(q.elapsed_s), num(q.gate_s), num(q.fork_hz),
       control_api_quartz_ts_method_name(q.ts_method), num(q.k_sigma),
+      jbool(q.filter_on), num(q.lpf_hz), num(q.notch_hz), num(q.notch_q),
+      num(q.pulse_gate), control_api_quartz_run_mode_name(q.run_mode),
+      static_cast<unsigned long>(q.completed_runs),
+      q.headline_from_last ? "last" : "current",
       static_cast<unsigned long>(q.sample_loss_restarts), num(q.rate_s_day),
       jbool(q.rate_valid), num(q.cal_ppm), cal_source, jbool(q.calibrated));
   off = q.mode == DSP_QUARTZ_MODE_MOTOR
@@ -224,6 +238,26 @@ int encode_quartz(char *dst, std::size_t dstlen, int off,
   off = appendf(dst, dstlen, off, ",\"fork\":");
   off = q.mode == DSP_QUARTZ_MODE_FORK ? encode_fork(dst, dstlen, off, q.fork)
                                        : appendf(dst, dstlen, off, "null");
+  off = appendf(dst, dstlen, off, ",\"last\":");
+  if (q.last.valid) {
+    char last_reason[kQuartzTextMax + 1u];
+    json_sanitize(q.last.reason, last_reason, sizeof(last_reason));
+    off = appendf(
+        dst, dstlen, off,
+        "{\"measurementId\":%lu,\"elapsedS\":%.7g,\"rateSDay\":%.6g,"
+        "\"rateWithoutSDay\":%.6g,\"rateValid\":%s,\"inhibition\":\"%s\","
+        "\"inhibitionPeriodS\":%.6g,\"pulses\":%lu,\"calPpm\":%.6g,"
+        "\"reason\":\"%s\"}",
+        static_cast<unsigned long>(q.last.measurement_id),
+        num(q.last.elapsed_s), num(q.last.rate_s_day),
+        num(q.last.rate_without_s_day), jbool(q.last.rate_valid),
+        control_api_quartz_inhibition_name(q.last.inhibition),
+        num(q.last.inhibition_period_s),
+        static_cast<unsigned long>(q.last.pulses), num(q.last.cal_ppm),
+        last_reason);
+  } else {
+    off = appendf(dst, dstlen, off, "null");
+  }
   return appendf(dst, dstlen, off, "}");
 }
 

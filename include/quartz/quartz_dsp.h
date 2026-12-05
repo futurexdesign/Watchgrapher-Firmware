@@ -140,6 +140,122 @@ private:
 };
 
 /**
+ * Designs {@code scipy.signal.butter(8, fc, "low", fs=fs, output="sos")}
+ * without scipy, the same way as {@link design_butterworth_highpass4}:
+ * prototype poles {@code exp(iπ(2k+9)/16)}, k = 0..7; low-pass transform
+ * {@code s -> s/ωc} with {@code ωc = 2·fs·tan(π·fc/fs)}; bilinear transform
+ * with all eight zeros at z = -1 and unity gain at DC; sections ordered as
+ * {@code zpk2sos} "nearest" (pole pair nearest the unit circle last), gain
+ * folded into the first section. Matches scipy to 1e-12 per coefficient.
+ *
+ * @param fs_hz Sample rate (Hz), > 0.
+ * @param fc_hz Corner (Hz), 0 < fc < fs/2.
+ * @return The four sections, or {@code std::nullopt} for invalid arguments.
+ */
+[[nodiscard]] std::optional<std::array<Biquad, 4>>
+design_butterworth_lowpass8(double fs_hz, double fc_hz) noexcept;
+
+/**
+ * Designs {@code scipy.signal.iirnotch(f0, Q, fs)}:
+ * {@code w0 = 2π·f0/fs, bw = w0/Q, g = 1/(1 + tan(bw/2))},
+ * {@code b = g·{1, -2cos w0, 1}, a = {1, -2g·cos w0, 2g - 1}}.
+ * The -3 dB width is f0/Q; the envelope time constant is about Q/(π·f0).
+ *
+ * @param fs_hz Sample rate (Hz), > 0.
+ * @param f0_hz Centre (Hz), 0 < f0 < fs/2.
+ * @param q Quality factor, > 0.
+ * @return The section, or {@code std::nullopt} for invalid arguments.
+ */
+[[nodiscard]] std::optional<Biquad> design_iirnotch(double fs_hz, double f0_hz,
+                                                    double q) noexcept;
+
+/** Settings of a {@link MotorFilter}; 0 disables an optional stage. */
+struct MotorFilterConfig {
+  double highpass_hz = 400.0; /**< HP4 corner (Hz), always on. */
+  double lowpass_hz = 0.0;    /**< LP8 corner (Hz); 0 = off. */
+  double notch_hz = 0.0;      /**< Notch centre (Hz); 0 = off. */
+  double notch_q = 20.0;      /**< Notch Q (used when the notch is on). */
+};
+
+/**
+ * The motor-pulse front end: one float32 DF1 cascade of the 4th-order
+ * Butterworth high-pass (2 sections), an optional 8th-order Butterworth
+ * low-pass (4 sections) and an optional notch (1 section), in that order.
+ * With only the high-pass enabled it is numerically identical to
+ * {@link Highpass4}.
+ *
+ * The low-pass removes interference above the pulse band (a 26.5 kHz
+ * switch-mode interferer folds to 21.5 kHz at fs = 48 kHz); the notch is for
+ * an interferer that folds inside it. All stages are linear time-invariant,
+ * so their group delay is the same for every pulse and cancels in every
+ * rate (handoff rule 4).
+ *
+ * Like {@link Highpass4}, the CMSIS instance points into this object, so it
+ * is neither copyable nor movable.
+ */
+class MotorFilter {
+public:
+  /** Most sections: HP4 (2) + LP8 (4) + notch (1). */
+  static constexpr std::size_t kMaxSections = 7u;
+
+  /** Constructs a pass-through (unconfigured) filter. */
+  MotorFilter() noexcept;
+  MotorFilter(const MotorFilter &) = delete;
+  MotorFilter &operator=(const MotorFilter &) = delete;
+  MotorFilter(MotorFilter &&) = delete;
+  MotorFilter &operator=(MotorFilter &&) = delete;
+  ~MotorFilter() = default;
+
+  /**
+   * Designs the cascade and clears its state.
+   *
+   * @param fs_hz Sample rate (Hz).
+   * @param cfg Stages and corners.
+   * @return {@code false} (filter left unchanged) for an invalid rate or
+   *         corner.
+   */
+  [[nodiscard]] bool configure(double fs_hz,
+                               const MotorFilterConfig &cfg) noexcept;
+
+  /** Zeroes the filter state. */
+  void reset() noexcept;
+
+  /**
+   * Filters a block. {@code in} and {@code out} may alias.
+   *
+   * @param in Input samples.
+   * @param out Output samples.
+   * @param n Number of samples.
+   */
+  void process(const float *in, float *out, std::size_t n) noexcept;
+
+  /** @return Sections in use (scipy sign convention, double). */
+  [[nodiscard]] const std::array<Biquad, kMaxSections> &sections()
+      const noexcept {
+    return sections_;
+  }
+
+  /** @return Number of sections in use (2, 3, 6 or 7). */
+  [[nodiscard]] std::size_t section_count() const noexcept { return count_; }
+
+  /** @return The configuration in use. */
+  [[nodiscard]] const MotorFilterConfig &config() const noexcept {
+    return cfg_;
+  }
+
+private:
+  /** Copies the sections into the CMSIS layout and re-initialises. */
+  void load_cmsis_coeffs() noexcept;
+
+  MotorFilterConfig cfg_{};                        /**< Configuration. */
+  std::array<Biquad, kMaxSections> sections_{};    /**< Designed sections. */
+  std::size_t count_ = 1u;                         /**< Sections in use. */
+  std::array<float, 5 * kMaxSections> coeffs_{};   /**< CMSIS coefficients. */
+  std::array<float, 4 * kMaxSections> state_{};    /**< CMSIS DF1 state. */
+  arm_biquad_casd_df1_inst_f32 inst_{};            /**< CMSIS instance. */
+};
+
+/**
  * An exact frequency-to-sample-rate ratio {@code f / fs = a / b} in lowest
  * terms. The phase of {@code exp(-2πi·f·n/fs)} at absolute sample {@code n}
  * is {@code 2π·((a·n) mod b) / b}: computed with integers it is exact at any

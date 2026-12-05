@@ -238,7 +238,7 @@ The reply is the full state; its `quartz` object is the new settings:
 ```json
 { "v": 1, "id": 21, "ok": true, "result": {
   "bypass": true, "blocks": { "...": {} },
-  "quartz": { "mode": "motor", "gateS": 60, "forkHz": 360, "tsMethod": "threshold", "kSigma": 8 } } }
+  "quartz": { "mode": "motor", "gateS": 60, "forkHz": 360, "tsMethod": "xcorr", "kSigma": 8, "lpfHz": 15000, "notchHz": 0, "notchQ": 20, "pulseGate": 0.25, "runMode": "repeat" } } }
 ```
 
 Read the measurement:
@@ -281,7 +281,7 @@ client.onNotify = (msg) => {
 };
 ```
 
-A change of `measurementId` means a new measurement (restart, mode or setting change, stream reset): clear any pulse list or plot, and key merged pulses by (`measurementId`, `sequence`). When `state` becomes `done` (the motor gate was reached) the result is frozen; `client.quartzRestart()` measures again. `getQuartzPulses` returns at most 8 pulses (`caps.quartzPulsesMax`); the `quartzPulse` notify delivers every pulse.
+A change of `measurementId` means a new measurement (restart, mode or setting change, stream reset): key merged pulses by (`measurementId`, `sequence`). In motor mode the default run mode is `repeat`: at each gate the result is kept as `last` and a new measurement (new `measurementId`) starts at once. Show it like the OLED does: when `headline === 'last'`, take the headline, its label and status from `rateSDay` and `last` (`last.inhibition`, `last.inhibitionPeriodS`, ...), which change only when a gate completes, and use the running measurement (`motor`, `elapsedS`, `gateS`) only for a progress line and "current run" details; keep the previous pulse rows until the new measurement has a pulse. With `runMode: "single"` the result freezes in state `done`; `client.quartzRestart()` measures again. A gate shorter than two inhibition periods (e.g. 10 s on a watch that inhibits every 10 s) can only give the raw rate; the default gate (0, until two inhibition events) gives the corrected one. `getQuartzPulses` returns at most 8 pulses (`caps.quartzPulsesMax`); the `quartzPulse` notify delivers every pulse.
 
 ---
 

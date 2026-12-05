@@ -23,6 +23,7 @@
 #include "dsp_types.h"
 #include "fw_identity.h"
 #include "hid_json.h"
+#include "quartz/quartz_engine.h"
 #include "timebase.h"
 
 #if TG_BLE
@@ -311,33 +312,15 @@ int encode_spectrum(char *dst, size_t dstlen, int off) {
   return off;
 }
 
-int encode_timing_window(char *dst, size_t dstlen, int off,
-                         const dsp_beat_timing_window_t &w) {
-  return appendf(
-      dst, dstlen, off,
-      "{\"rateSDay\":%.6g,\"beatErrorMs\":%.6g,\"amplitudeDeg\":%.6g,"
-      "\"beatErrorAngleDeg\":%.6g,\"samples\":%lu,\"rateValid\":%s,"
-      "\"beatErrorValid\":%s,\"amplitudeValid\":%s,"
-      "\"beatErrorAngleValid\":%s}",
-      static_cast<double>(w.rate_s_day), static_cast<double>(w.beat_error_ms),
-      static_cast<double>(w.amplitude_deg),
-      static_cast<double>(w.beat_error_angle_deg),
-      static_cast<unsigned long>(w.samples), w.rate_valid ? "true" : "false",
-      w.beat_error_valid ? "true" : "false",
-      w.amplitude_valid ? "true" : "false",
-      w.beat_error_angle_valid ? "true" : "false");
-}
-
 /**
- * Formats a degree value as a JSON number, or {@code null} when it is not a
- * reading.
+ * Formats a value as a JSON number, or {@code null} when it is not a reading.
  *
  * @param dst Destination, at least 16 bytes.
  * @param len Capacity of {@code dst}.
- * @param v Value (degrees).
+ * @param v Value.
  * @param valid False yields {@code null}.
  */
-void format_deg_or_null(char *dst, size_t len, float v, bool valid) {
+void format_num_or_null(char *dst, size_t len, float v, bool valid) {
   if (valid) {
     snprintf(dst, len, "%.6g", static_cast<double>(v));
   } else {
@@ -345,14 +328,61 @@ void format_deg_or_null(char *dst, size_t len, float v, bool valid) {
   }
 }
 
+/**
+ * Encodes one timing window.
+ *
+ * @param w The window.
+ * @param with_span Also encode the span-fit members ({@code avgLong} only):
+ *        {@code rateUncertaintySDay}, {@code rateP5SDay},
+ *        {@code rateP95SDay} (each {@code null} when not a reading) and
+ *        the support figures {@code beatsUsed}, {@code beatsExpected},
+ *        {@code windowsUsed}, {@code windowsTotal}.
+ */
+int encode_timing_window(char *dst, size_t dstlen, int off,
+                         const dsp_beat_timing_window_t &w,
+                         bool with_span = false) {
+  off = appendf(
+      dst, dstlen, off,
+      "{\"rateSDay\":%.6g,\"beatErrorMs\":%.6g,\"amplitudeDeg\":%.6g,"
+      "\"beatErrorAngleDeg\":%.6g,\"samples\":%lu,\"rateValid\":%s,"
+      "\"beatErrorValid\":%s,\"amplitudeValid\":%s,"
+      "\"beatErrorAngleValid\":%s",
+      static_cast<double>(w.rate_s_day), static_cast<double>(w.beat_error_ms),
+      static_cast<double>(w.amplitude_deg),
+      static_cast<double>(w.beat_error_angle_deg),
+      static_cast<unsigned long>(w.samples), w.rate_valid ? "true" : "false",
+      w.beat_error_valid ? "true" : "false",
+      w.amplitude_valid ? "true" : "false",
+      w.beat_error_angle_valid ? "true" : "false");
+  if (off < 0 || !with_span) {
+    return off < 0 ? -1 : appendf(dst, dstlen, off, "}");
+  }
+  char unc[16];
+  char p5[16];
+  char p95[16];
+  format_num_or_null(unc, sizeof(unc), w.rate_uncertainty_s_day,
+                     w.rate_uncertainty_valid);
+  format_num_or_null(p5, sizeof(p5), w.rate_p5_s_day, w.rate_spread_valid);
+  format_num_or_null(p95, sizeof(p95), w.rate_p95_s_day, w.rate_spread_valid);
+  return appendf(dst, dstlen, off,
+                 ",\"rateUncertaintySDay\":%s,\"rateP5SDay\":%s,"
+                 "\"rateP95SDay\":%s,\"beatsUsed\":%lu,"
+                 "\"beatsExpected\":%lu,\"windowsUsed\":%lu,"
+                 "\"windowsTotal\":%lu}",
+                 unc, p5, p95, static_cast<unsigned long>(w.beats_used),
+                 static_cast<unsigned long>(w.beats_expected),
+                 static_cast<unsigned long>(w.windows_used),
+                 static_cast<unsigned long>(w.windows_total));
+}
+
 int encode_beat(char *dst, size_t dstlen, int off) {
   dsp_beat_rate_t b{};
   control_api_get_beat_rate(&b);
   char amp_tick[16];
   char amp_tock[16];
-  format_deg_or_null(amp_tick, sizeof(amp_tick), b.amplitude_tick_deg,
+  format_num_or_null(amp_tick, sizeof(amp_tick), b.amplitude_tick_deg,
                      b.amplitude_tick_valid);
-  format_deg_or_null(amp_tock, sizeof(amp_tock), b.amplitude_tock_deg,
+  format_num_or_null(amp_tock, sizeof(amp_tock), b.amplitude_tock_deg,
                      b.amplitude_tock_valid);
   off = appendf(
       dst, dstlen, off,
@@ -365,6 +395,7 @@ int encode_beat(char *dst, size_t dstlen, int off) {
       "\"timebaseOk\":%s,\"ratePoints\":%lu,\"jitterUs\":%.6g,"
       "\"timingSource\":\"%s\",\"handovers\":%lu,"
       "\"dropTimedBeats\":%lu,\"dropFallbacks\":%lu,"
+      "\"knocksRejected\":%lu,"
       "\"calPpm\":%.6g,\"calSource\":\"%s\","
       "\"rateSDay\":%.6g,\"beatErrorMs\":%.6g,\"amplitudeDeg\":%.6g,"
       "\"beatErrorSignedMs\":%.6g,\"beatErrorSource\":\"%s\","
@@ -391,6 +422,7 @@ int encode_beat(char *dst, size_t dstlen, int off) {
       static_cast<unsigned long>(b.handovers),
       static_cast<unsigned long>(b.drop_timed_beats),
       static_cast<unsigned long>(b.drop_fallbacks),
+      static_cast<unsigned long>(b.knocks_rejected),
       static_cast<double>(b.cal_ppm), b.cal_source ? b.cal_source : "none",
       static_cast<double>(b.rate_s_day), static_cast<double>(b.beat_error_ms),
       static_cast<double>(b.amplitude_deg),
@@ -424,7 +456,7 @@ int encode_beat(char *dst, size_t dstlen, int off) {
   if (off < 0) {
     return -1;
   }
-  off = encode_timing_window(dst, dstlen, off, b.avg_long);
+  off = encode_timing_window(dst, dstlen, off, b.avg_long, true);
   if (off < 0) {
     return -1;
   }
@@ -483,12 +515,44 @@ struct QuartzPatchParam {
   const char *range;     /**< Accepted values, for the error message. */
 };
 
-/** Numeric quartz settings accepted by patchState (tsMethod is separate). */
-constexpr std::array<QuartzPatchParam, 3> kQuartzPatchParams = {{
+/** Numeric quartz settings accepted by patchState (tsMethod is separate).
+ * A null range is rate-dependent and formatted by quartz_range_message(). */
+constexpr std::array<QuartzPatchParam, 7> kQuartzPatchParams = {{
     {"gateS", "gate", "quartz.gateS must be 0 or 3..960"},
     {"forkHz", "forkHz", "quartz.forkHz must be 300, 341.33, 360, 480 or 720"},
     {"kSigma", "kSigma", "quartz.kSigma must be 4..20"},
+    {"lpfHz", "lpfHz", nullptr},
+    {"notchHz", "notchHz", nullptr},
+    {"notchQ", "notchQ", "quartz.notchQ must be 5..50"},
+    {"pulseGate", "pulseGate", "quartz.pulseGate must be 0 or 0.05..0.9"},
 }};
+
+/** Buffer for a rate-dependent range message. */
+char g_quartz_range_msg[64];
+
+/**
+ * @param prm A parameter whose range depends on the capture rate.
+ * @return Its badParam text at the current rate, e.g.
+ *         {@code quartz.lpfHz must be 0 or 4000..16800}.
+ */
+const char *quartz_range_message(const QuartzPatchParam &prm) {
+  if (prm.range != nullptr) {
+    return prm.range;
+  }
+  dsp_quartz_t q{};
+  control_api_get_quartz(&q);
+  const float fs = static_cast<float>(
+      q.source_hz != 0u ? q.source_hz : quartz::engine::kRate48kHz);
+  const bool lpf = std::strcmp(prm.json_name, "lpfHz") == 0;
+  const float lo = lpf ? quartz::engine::kLpfMinHz : quartz::engine::kNotchMinHz;
+  const float hi = (lpf ? quartz::engine::kLpfMaxFraction
+                        : quartz::engine::kNotchMaxFraction) *
+                   fs;
+  std::snprintf(g_quartz_range_msg, sizeof(g_quartz_range_msg),
+                "quartz.%s must be 0 or %.0f..%.0f", prm.json_name,
+                static_cast<double>(lo), static_cast<double>(std::floor(hi)));
+  return g_quartz_range_msg;
+}
 
 /**
  * Applies the {@code quartz} member of a patch: the parameters first, then
@@ -527,9 +591,26 @@ constexpr std::array<QuartzPatchParam, 3> kQuartzPatchParams = {{
       return kBadTs;
     }
   }
+  constexpr const char *kBadRun =
+      "quartz.runMode must be single, repeat or continuous";
+  auto run = DSP_QUARTZ_RUN_COUNT;
+  const bool has_run = json::find_key(obj, "runMode") != nullptr;
+  if (has_run) {
+    double v = -1.0;
+    if (json::get_string(obj, "runMode", name, sizeof(name))) {
+      run = control_api_quartz_run_mode_from_name(name);
+    } else if (json::get_double(obj, "runMode", &v) &&
+               (v == 0.0 || v == 1.0 || v == 2.0)) {
+      run = static_cast<dsp_quartz_run_mode_t>(static_cast<int>(v));
+    }
+    if (run == DSP_QUARTZ_RUN_COUNT) {
+      return kBadRun;
+    }
+  }
   const bool supported = quartz_supported();
   if (!supported &&
-      (has_ts || (has_mode && mode != DSP_QUARTZ_MODE_MECHANICAL))) {
+      (has_ts || has_run ||
+       (has_mode && mode != DSP_QUARTZ_MODE_MECHANICAL))) {
     return "quartz timing needs the PCM1808 source";
   }
   for (const auto &prm : kQuartzPatchParams) {
@@ -541,12 +622,16 @@ constexpr std::array<QuartzPatchParam, 3> kQuartzPatchParams = {{
       return "quartz timing needs the PCM1808 source";
     }
     if (!control_api_set_quartz_param(prm.api_name, static_cast<float>(v))) {
-      return prm.range;
+      return quartz_range_message(prm);
     }
   }
   if (has_ts &&
       !control_api_set_quartz_param("tsMethod", static_cast<float>(ts))) {
     return kBadTs;
+  }
+  if (has_run &&
+      !control_api_set_quartz_param("runMode", static_cast<float>(run))) {
+    return kBadRun;
   }
   if (has_mode && !control_api_set_quartz_mode(mode)) {
     return "quartz timing needs the PCM1808 source";

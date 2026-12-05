@@ -1,6 +1,6 @@
 # HID control plane (WebHID / JS-first)
 
-**Status:** Implemented (H1–H6 in firmware; H4 example page). The serial CLI is only in `TG_SERIAL_CLI` builds; the CDC port (upload auto-reset) is in every build. H7 (BLE transport and control ownership, §4.6) is in progress: see [`BLE_CONTROL_PLANE.md`](BLE_CONTROL_PLANE.md). This document is normative for hosts and firmware. Where this document and the code differ, the code (`src/hid_control.cpp`, `src/hid_json.cpp`) wins; please report the difference.
+**Status:** Implemented (H1–H6 in firmware; H4 example page; H7 BLE transport and control ownership, §4.6, implemented and Mac hardware-verified, with iPad/Bluefy checks and the 1 h soak still open — see [`BLE_CONTROL_PLANE.md`](BLE_CONTROL_PLANE.md) and [`acceptance_results.md`](acceptance_results.md)). The serial CLI is only in `TG_SERIAL_CLI` builds; the CDC port (upload auto-reset) is in every build. This document is normative for hosts and firmware. Where this document and the code differ, the code (`src/hid_control.cpp`, `src/control/`, `src/hid_json.cpp`) wins; please report the difference.
 
 **Goal:** Expose the same DSP surface as [`control_api`](../include/control_api.h) to a browser via [WebHID](https://developer.mozilla.org/en-US/docs/Web/API/WebHID_API), without parsing CLI text or C enums. Audio stays on UAC2; HID carries control JSON only.
 
@@ -201,7 +201,7 @@ Exact `message` strings of the error replies the firmware emits (a host may show
 | `badParam` | `patch rejected` | `patchState`: `blocks` or a block entry is not an object, a block param is out of range, or an enable is refused (fields applied earlier in the patch stay applied). Unknown block names, unknown param names and read-only params are silently skipped |
 | `badParam` | `quartz must be an object` | `patchState` with a non-object `quartz` |
 | `badParam` | `quartz.mode must be mechanical, motor, lcd or fork` / `quartz.mode must be a string` / `quartz.tsMethod must be threshold or xcorr` | `patchState.quartz` |
-| `badParam` | `quartz.gateS must be 0 or 3..960` / `quartz.forkHz must be 300, 341.33, 360, 480 or 720` / `quartz.kSigma must be 4..20` | `patchState.quartz` numeric settings |
+| `badParam` | `quartz.gateS must be 0 or 3..960` / `quartz.forkHz must be 300, 341.33, 360, 480 or 720` / `quartz.kSigma must be 4..20` / `quartz.lpfHz must be 0 or 4000..16800` / `quartz.notchHz must be 0 or 450..21600` (both upper limits at the current rate) / `quartz.notchQ must be 5..50` / `quartz.pulseGate must be 0 or 0.05..0.9` / `quartz.runMode must be single, repeat or continuous` | `patchState.quartz` numeric settings |
 | `badParam` | `quartz timing needs the PCM1808 source` | `patchState.quartz` anything but `mode: "mechanical"` on a build without the quartz engine (`caps.quartz` false) |
 | `badRequest` | `quartzRestart needs motor, lcd or fork mode` / `quartz timing needs the PCM1808 source` | `quartzRestart` in mechanical mode / on a build without quartz |
 | `unknownOp` | the op name | Unknown `op` |
@@ -316,7 +316,7 @@ Quartz settings (mode, gate, fork frequency, timestamp method, threshold) are pa
     "blocks": [
       "levelMeter", "gain", "limiter", "filterBank",
       "eventDetect", "beatRate", "noiseFloor", "eventLog",
-      "softGate", "notch", "agc", "firBank", "spectrum"
+      "softGate", "notch", "agc", "firBank", "spectrum", "detectFilter"
     ],
     "pipeline": [
       { "key": "input", "group": "source", "order": 0, "inputs": [] },
@@ -367,7 +367,7 @@ Capability keys added by H7 (same rule: absent means `false`):
 **`caps.pipeline`.** Describes how data flows through the DSP so that a UI can draw it from the device instead of hard-coding it. Each node is
 
 ```json
-{ "key": "eventDetect", "group": "analysis", "order": 4, "inputs": ["input", "noiseFloor"] }
+{ "key": "eventDetect", "group": "analysis", "order": 4, "inputs": ["detectFilter", "noiseFloor"] }
 ```
 
 - `key`: a block key from `caps.blocks`, or one of the pseudo-nodes `input`, `pcm24`, `usb`, `quartz`. `bypass` is not a node (it gates the whole process chain).
@@ -382,8 +382,9 @@ As built (from `src/dsp_blocks.cpp`, derived from `dsp_graph_process`):
 | `input` | source | 0 | none |
 | `levelMeter` | analysis | 0 | `input`, `limiter` (measures pre on `input` and post at the end of the chain; the post tap only reads) |
 | `spectrum` | analysis | 2 | `input` |
-| `noiseFloor` | analysis | 3 | `input` |
-| `eventDetect` | analysis | 4 | `input`, `noiseFloor` |
+| `detectFilter` | analysis | 1 | `input` (a filtered copy for the detector: its own notch and 65-tap FIR; disabled = the raw block; it never changes the audio or the meters) |
+| `noiseFloor` | analysis | 3 | `detectFilter` |
+| `eventDetect` | analysis | 4 | `detectFilter`, `noiseFloor` |
 | `eventLog` | analysis | 5 | `eventDetect` |
 | `beatRate` | analysis | 6 | `eventDetect` (a sibling of `eventLog`: `beatRate` does **not** read `eventLog`) |
 | `notch` | process | 1 | `input` |
@@ -439,7 +440,7 @@ Typical flow:
 3. `subscribe` `{"quartzHz":1,"quartzPulses":true}` → `quartz` notifies (the `getQuartz` snapshot) and one `quartzPulse` notify per motor pulse.
 4. When `state` is `done` (motor gate reached), the result is frozen; `quartzRestart` measures again.
 
-`state` values: `idle` (mechanical mode, or no engine), `waitTimebase` (capture rate not verified yet), `unsupportedRate` (verified rate is not 48 kHz), `acquiring` (running, no rate yet; `reason` says what it waits for), `measuring` (a rate exists and is refined), `done` (motor gate reached; result frozen). `reason` is human-readable display text, never parse it. In `usbMic` mode the engine is off (§5.4): `analysis` is `"off"`, `state` is `idle` and `reason` is `"USB Audio mode"`, whatever `mode` is; the mode setting is kept and measuring starts again, from scratch, when `standalone` is selected.
+`state` values: `idle` (mechanical mode, or no engine), `waitTimebase` (capture rate not verified yet), `unsupportedRate` (verified rate is neither 48 nor 24 kHz), `acquiring` (running, no rate yet; `reason` says what it waits for), `measuring` (a rate exists and is refined), `done` (motor gate reached; result frozen). `reason` is human-readable display text, never parse it. In `usbMic` mode the engine is off (§5.4): `analysis` is `"off"`, `state` is `idle` and `reason` is `"USB Audio mode"`, whatever `mode` is; the mode setting is kept and measuring starts again, from scratch, when `standalone` is selected.
 
 Motor gate (`gateS`): `0` = run until two inhibition events have been seen, otherwise 3..960 s (10 and 60 are the usual choices). A 10 s gate on a watch that inhibits every 60 s reports the raw rate, so always show the inhibition status (`motor.inhibition`, §8.5).
 
@@ -703,9 +704,9 @@ Result `{ "owner": "ble", "previous": "usbHid" }`. `owner` is the requesting lin
     "filterBank": { "enabled": true, "params": { "preset": 1 } },
     "eventDetect": {
       "enabled": true,
-      "params": { "threshold": 6, "prerollMs": 25, "tailMs": 25 }
+      "params": { "threshold": 6, "prerollMs": 25, "tailMs": 25, "detectSource": 0 }
     },
-    "beatRate": { "enabled": true, "params": { "liftAngle": 51, "vph": 0, "calPpm": 0, "windowS": 6, "avgS": 10, "timingLandmark": 0, "settleS": 0 } },
+    "beatRate": { "enabled": true, "params": { "liftAngle": 51, "vph": 0, "calPpm": 0, "windowS": 6, "avgS": 10, "timingLandmark": 1, "settleS": 0, "knockRatio": 2.3 } },
     "noiseFloor": { "enabled": true, "params": {} },
     "eventLog": { "enabled": false, "params": {} },
     "softGate": {
@@ -718,9 +719,10 @@ Result `{ "owner": "ble", "previous": "usbHid" }`. `owner` is the requesting lin
       "params": { "target": 0.35, "tauS": 1.5, "gainDb": 0 }
     },
     "firBank": { "enabled": false, "params": { "preset": 0 } },
-    "spectrum": { "enabled": false, "params": { "stride": 1 } }
+    "spectrum": { "enabled": false, "params": { "stride": 1 } },
+    "detectFilter": { "enabled": false, "params": { "notchHz": 0, "preset": 1 } }
   },
-  "quartz": { "mode": "motor", "gateS": 60, "forkHz": 360, "tsMethod": "threshold", "kSigma": 8 }
+  "quartz": { "mode": "motor", "gateS": 60, "forkHz": 360, "tsMethod": "xcorr", "kSigma": 8, "lpfHz": 15000, "notchHz": 0, "notchQ": 20, "pulseGate": 0.25, "runMode": "repeat" }
 }
 ```
 
@@ -739,8 +741,13 @@ Notes:
 | `mode` | string | `"mechanical"` \| `"motor"` \| `"lcd"` \| `"fork"` (case-insensitive on input) | `"mechanical"` |
 | `gateS` | number, s | `0` = until two inhibition events, or 3..960 (motor only) | `0` |
 | `forkHz` | number, Hz | `300`, `341.333` (= 1024/3; any value within 0.01 Hz selects it), `360`, `480`, `720` (fork only) | `360` |
-| `tsMethod` | string | `"threshold"` (50 % leading-edge crossing) \| `"xcorr"` (template cross-correlation); case-insensitive, and `0` / `1` are accepted on input (motor only) | `"threshold"` |
+| `tsMethod` | string | `"threshold"` (50 % leading-edge crossing) \| `"xcorr"` (template cross-correlation); case-insensitive, and `0` / `1` are accepted on input (motor only). Reads the method in effect. Until a different method is written it follows the capture rate and `lpfHz`: `xcorr` at 24 kHz or with the LP8 on, `threshold` only at 48 kHz with `lpfHz` 0. Writing the method in effect is a no-op | `"xcorr"` (48 kHz with LP8, and 24 kHz) |
 | `kSigma` | number | Motor detection threshold in noise sigmas, 4..20 | `8` |
+| `lpfHz` | number | Motor front-end 8th-order Butterworth low-pass corner (Hz), after the 400 Hz high-pass: `0` (off) or 4000..0.35·`sourceHz` (16800 at 48 kHz). Reads the value in effect; it follows the rate until a different value is written (writing the value in effect is a no-op), and an override out of range after a rate change falls back to the default (motor only) | `15000` at 48 kHz, `0` at 24 kHz |
+| `notchHz` | number | Motor front-end notch centre (Hz): `0` (off) or 450..0.45·`sourceHz`, for an interferer that folds into the pulse band. Detection waits max(50 ms, 10·Q/(π·f)) after a (re)start for it to settle (motor only) | `0` |
+| `notchQ` | number | Notch Q, 5..50 (−3 dB width `notchHz / notchQ`) | `20` |
+| `pulseGate` | number | Motor pulse gate: a detected pulse whose peak is below `pulseGate` × the typical peak (median of the last 8 kept) is dropped as interference; `0` = off, else 0.05..0.9. The first 2.5 s of pulses are held to choose the reference; dropped pulses are counted in `getQuartz.motor.gatedPulses` (motor only) | `0.25` |
+| `runMode` | string | What a motor measurement does at its gate: `"single"` (freeze, state `done`, until a restart), `"repeat"` (keep the result as `getQuartz.last`, start the next measurement; the headline shows the last complete result), `"continuous"` (ignore the gate; one measurement keeps refining). `0` / `1` / `2` accepted on input. Changing it restarts a motor measurement and clears `last`. LCD and fork have no gate and always run | `"repeat"` |
 
 Settings are not persisted; they return to the defaults on reboot.
 ### 6.2 Merge-patch semantics
@@ -797,6 +804,7 @@ JSON uses camelCase. Firmware maps to existing C/CLI names:
 | `limiter` | `limiter` |
 | `notch` | `notch` |
 | `agc` | `agc` |
+| `detectFilter` | `detect_filter` (alias `dfilter`) |
 
 The authoritative block / parameter name table is `src/dsp_blocks.cpp`
 (`dsp_block_info()`); the tables below mirror it.
@@ -823,6 +831,9 @@ The authoritative block / parameter name table is `src/dsp_blocks.cpp`
 | `avgS` | `avgS` / `avg_s` |
 | `timingLandmark` | `timingLandmark` / `timing_landmark` |
 | `settleS` | `settleS` / `settle_s` |
+| `knockRatio` | `knockRatio` / `knock_ratio` |
+| `detectSource` | `detect_source` (`eventDetect`) |
+| `notchHz` | `notch_hz` (`detectFilter`) |
 
 Quartz settings (`patchState.quartz`, §6.1) map to `control_api_set_quartz_mode` / `control_api_set_quartz_param` (CLI `quartz …`):
 
@@ -833,6 +844,7 @@ Quartz settings (`patchState.quartz`, §6.1) map to `control_api_set_quartz_mode
 | `quartz.forkHz` | `forkHz` / `fork_hz` |
 | `quartz.tsMethod` | `tsMethod` / `ts_method` (`threshold` = 0, `xcorr` = 1) |
 | `quartz.kSigma` | `kSigma` / `k_sigma` |
+| `quartz.lpfHz` / `notchHz` / `notchQ` / `pulseGate` / `runMode` | `lpfHz` / `lpf_hz`, `notchHz` / `notch_hz`, `notchQ` / `notch_q`, `pulseGate` / `pulse_gate`, `runMode` / `run_mode` |
 
 `filterBank.preset` and `firBank.preset`: `0`=bypass/off, `1`=wide, `2`=medium, `3`=narrow (writing a preset also sets the block's `enabled` to `preset != 0`).  
 `spectrum.stride`: integer 1..16 (analyse every n-th block).  
@@ -844,11 +856,14 @@ Quartz settings (`patchState.quartz`, §6.1) map to `control_api_set_quartz_mode
 value while PPS is locked). Read-only here: `patchState` ignores it, so echoing state
 back cannot overwrite a stored NTP calibration. Change it with `setTimebase`.
 `beatRate.windowS`: rate/beat-error fit window in seconds, 2..30 (default 6).  
-`beatRate.avgS`: integration time of the reported long average (`avgLong`, and the OLED readout) in seconds, 1..60 (default 10). Changing it keeps the sample history, so a longer window fills in as ticks arrive. Not persisted.  
-`beatRate.timingLandmark`: which landmark of each beat is timed for the rate fit: `0` = the unlock (default), `1` = the drop. The drop is timed by a beat template (the shape of the whole beat, learned per side from the first 16 beats and then updated slowly) and not by a single peak, so it does not jump between the unlock and the drop when their loudness changes; on the ten recorded test clips the fit jitter fell on nine (by 1.5 to 8 times) and rose on one clipped recording. With `1` the readings start as early as with `0`: until both sides' templates hold 16 beats (about 5 s at 21,600 A/h) the fit runs on unlock times (`timingSource` `"unlock"`), and its readings are published and averaged like any other. Then comes the handover: each stored point of the fit is shifted by its side's running mean of (drop - unlock), and later beats use drop times (`timingSource` `"drop"`, `handovers` +1). The handover is not a cut and does not restart the fit or the stretch, so the fit's rate is continuous.
+`beatRate.avgS`: integration time of the reported long average (`avgLong`, and the OLED readout) in seconds, 1..60 (default 10). Changing it keeps the sample history, so a longer window fills in as ticks arrive. The rate span fit (§8.2) holds `avgS` complete seconds plus the second still filling, and never fewer than 5 s; the uncertainty and spread need about 20 s and 15 s. Not persisted.
+`beatRate.timingLandmark` selects the landmark timed for the rate fit. `0` uses the unlock; `1` (default) uses hybrid drop timing. The drop is timed by matching the whole beat shape, learned per side from the first 16 beats and then updated slowly. Readings start on unlock times (`timingSource` `"unlock"`) and are published and averaged while the templates learn (about 5 s at 21,600 A/h). At handover, each stored point of the fit is shifted by its side's running mean of (drop - unlock), and later beats use drop times (`timingSource` `"drop"`, `handovers` +1). The fit and stretch continue through handover, so the fit's rate is continuous.
 
-The rate and beat-error samples of the rolling means (`avg1s`, `avgLong`) taken while the stretch was provisional (under 10 s, partly unlock-timed) are dropped when `settled` becomes `true`: on a noisy recording a 5 s rate is off by tens of s/d and would otherwise stay in a long average. The averages therefore restart at that moment (invalid for about the next 0.3 s, then refilled from settled readings). Amplitude samples are kept. After the handover beat error comes from drop times, so it includes any difference in lift between the two sides; it can read higher than the unlock-based value on a watch whose two sides lift differently. A beat the template cannot time (correlation below 0.4, or too old for the 82 ms envelope ring) keeps its unlock time plus that side's mean lift; `dropFallbacks` counts them. Changing the value restarts the fit and clears the averages. Not persisted.  
-`beatRate.settleS`: seconds, 0..60 (default 0). After a cut (§8.2) the first `settleS` s of the new stretch do not enter the rolling means (`avg1s`, `avgLong`), for rate, beat error and amplitude alike. The instant values are not affected. Not persisted.  
+The rate and beat-error samples of the rolling mean `avg1s` taken while the stretch was provisional (under 10 s, partly unlock-timed) are dropped when `settled` becomes `true`: on a noisy recording a 5 s rate is off by tens of s/d. The 1 s mean therefore restarts at that moment (invalid for about the next 0.3 s, then refilled from settled readings). The long average's rate is a span fit (§8.2) and is not restarted: it drops the unlock-timed beats before the handover once the drop-timed beats alone cover 5 s. Amplitude samples are kept. After the handover beat error comes from drop times, so it includes any difference in lift between the two sides; it can read higher than the unlock-based value on a watch whose two sides lift differently. A beat the template cannot time (correlation below 0.4, or too old for the 82 ms envelope ring) keeps its unlock time plus that side's mean lift; `dropFallbacks` counts them. Changing the value restarts the fit and clears the averages. Not persisted.
+`beatRate.settleS`: seconds, 0..60 (default 0). After a cut (§8.2) the first `settleS` s of the new stretch do not enter the rolling means (`avg1s`, `avgLong`) nor the span fit behind `avgLong.rateSDay`, for rate, beat error and amplitude alike. The instant values are not affected. Not persisted.
+`beatRate.knockRatio`: 0 (gate off) or 1.2..20 (default 2.3). The knock gate (item 6 of the timing plan) refuses an event whose energy exceeds this multiple of the median energy of the last 16 accepted beats: a knock or handling thump, not a tick. The energy is that of the detector's gate signal over the event (the squared raw `|x|`, or the 1.5 kHz envelope with `detectSource` 1). A refused event is not a beat: it joins no interval, fit, span, shape window, template or amplitude, and does not move the unlock reference; it only counts toward the no-watch rule as a miss. The gate stays off until 8 beats are accepted and lets the next event through (forgetting its history) after 3 refusals in a row, so a watch whose ticks become louder is not locked out. Opentimegrapher silences more than 2x; the default is 2.3 because the loudest genuine ticks of the recorded clips reach 2.15x while the generated knocks start at 2.48x. Counted in `getBeat` `knocksRejected`. Changing it forgets the history. Not persisted.
+`eventDetect.detectSource`: 0 (default) gates stage A (the detector that opens an event) on raw `|x|` of the detector input, as before item 6; 1 gates it on the mean rectified 1.5 kHz high-pass envelope that stage B already computes, with the raw pulses still read 0.25 ms late for the landmarks. The envelope is immune to mains hum and rumble (a hummed clip locks), but handling noise reaches it as few events, so the no-watch rule reacts seconds late; it is therefore not the default. For a hummed input prefer `detectFilter` with `notchHz` 50/60 and `preset` 3. Changing it drops the event in progress. Not persisted.
+`detectFilter.notchHz`: 0 (off), 50 or 60. `detectFilter.preset`: 0=bypass, 1=wide, 2=medium, 3=narrow (the `firBank` bands; default 1 when designed). The block is **disabled by default** and, disabled, the detector input is the raw block bit for bit; both parameters can be written while it is disabled. Enabled, the detector (and `noiseFloor`) sees the input through a notch and a 65-tap linear-phase FIR that no process-path block shares; the group delay (32 samples at 48 kHz) is compensated, so event and beat times stay on raw sample time (within a few samples of the unfiltered run); the first 64 samples after a reset or change are warm-up and open no event. Toggling or retuning it resets the filter state and the event in progress, never the beat history. A knock is broadband and the FIR keeps only a band of it, so the knock gate sees less of it through a narrow preset (lower `knockRatio` if needed). RAM: about 3.7 kB. Not persisted.
 `gain.db`: -40..40 (writing it also enables `gain` and clears bypass). `eventDetect.threshold`: 1..100 (× noise floor);
 `prerollMs`: 0..100; `tailMs`: 1..200. `softGate.floorDb`: -60..0;
 `attackMs`: 0.1..50; `releaseMs`: 1..500. Non-finite values are rejected.
@@ -997,7 +1012,7 @@ Only one message is in flight at a time. When pushes compete, the order each pol
 ### 8.2 `DspBeatRate`
 
 Unlock-based Witschi-style timing (rate s/d, beat error ms, amplitude °).  
-`beatRate.params` `liftAngle`, `vph` (`0` = auto), `windowS`, `avgS`, `timingLandmark` (`0` unlock, `1` drop) and `settleS` are set via `patchState`; `calPpm` is reported there but set with `setTimebase`.
+`beatRate.params` `liftAngle`, `vph` (`0` = auto), `windowS`, `avgS`, `timingLandmark` (`0` unlock, `1` hybrid drop by default) and `settleS` are set via `patchState`; `calPpm` is reported there but set with `setTimebase`.
 
 Rate and beat error come from a least-squares fit of sub-sample unlock times over the last `windowS` seconds, not from single intervals. Each tick refines the fit, so the instant values are already smoothed over that window. Fields that describe the fit and the timebase:
 
@@ -1018,10 +1033,11 @@ Rate and beat error come from a least-squares fit of sub-sample unlock times ove
 | `handovers` | Handovers from unlock to drop times since the stream reset |
 | `dropTimedBeats` | Beats timed at the drop by the beat template since the last stream reset; `0` with `timingLandmark` = 0 |
 | `dropFallbacks` | Beats that should have been timed at the drop but were not (template still learning, correlation below 0.4, or the beat outside the envelope ring) since the last stream reset |
+| `knocksRejected` | Events the knock gate (`beatRate.knockRatio`) refused since the last stream reset |
 | `beatErrorSignedMs` | Signed beat error (ms): positive when the Tick comes late. Tick is the side that came late over the first seconds of the watch (decided when the stretch first reads, within 0.1 ms of zero the side of the stretch's first beat) and keeps that label until the nominal rate changes, so the value starts positive and can turn negative. Valid with `beatErrorValid`; `beatErrorMs` is its magnitude. With `timingLandmark` = 0 it equals `beatErrorMs` |
 | `beatErrorSource` | `"unlock"` or `"drop"`. `"unlock"`: the unlock landmark (the unlock-timed fit, or, with the drop landmark, the median over 2 s shape windows of the drop beat error corrected by each side's unlock-to-drop time). `"drop"`: the drop-timed fit, used while fewer than 3 windows exist or the windows disagree in sign beyond their spread |
 | `amplitudeTickDeg` / `amplitudeTockDeg` | Amplitude of the Tick and the Tock side (degrees): median over the 2 s shape windows of the averaging span. `null` unless `timingLandmark` = 1 and the stretch has a window with that side valid. The Tick side is the one `beatErrorSignedMs` calls late |
-| `amplitudeWindows` | `{ "used", "total" }`: shape windows of the averaging span that gave an amplitude on both sides, and all windows of the span that held a beat. The window median is the `avgLong.amplitudeDeg` reading |
+| `amplitudeWindows` | `{ "used", "total" }`: shape windows of the averaging span that gave an amplitude on both sides, and all windows of the span that held a beat. The window median is the `avgLong.amplitudeDeg` reading. Mirrored as `avgLong.windowsUsed` / `windowsTotal` (same counters) |
 | `calPpm` / `calSource` | Sample-clock correction applied to all timing, and where it came from (`none` / `manual` / `ntp` / `pps`) |
 
 Top-level `rateSDay` / `beatErrorMs` / `amplitudeDeg` are the **instant** view (latest fit). Nested windows:
@@ -1031,13 +1047,25 @@ Top-level `rateSDay` / `beatErrorMs` / `amplitudeDeg` are the **instant** view (
 | `instant` | Same values as the top-level rate/BE/amp fields |
 | `avg1s` | Arithmetic mean of instant samples over the last ~1 s |
 | `avgS` | Integration time of `avgLong` in seconds (the `beatRate.avgS` param) |
-| `avgLong` | Arithmetic mean of instant samples over the last `avgS` seconds. Replaces the fixed-10 s `avg10s` of earlier firmware |
+| `avgLong` | Long average over the last `avgS` seconds (replaces the fixed-10 s `avg10s` of earlier firmware). `rateSDay` and the drop- or unlock-timed `beatErrorMs` come from one least-squares fit through the beats of the span (**span fit**, below); `amplitudeDeg` and `beatErrorAngleDeg` keep the arithmetic mean of instant samples (or, with `timingLandmark` = 1, the shape-window medians). Adds `rateUncertaintySDay`, `rateP5SDay`, `rateP95SDay` and the support figures `beatsUsed`, `beatsExpected`, `windowsUsed`, `windowsTotal` |
+
+**Span fit (`avgLong`, opentimegrapher M2 / M6).** The fit model `t = a + P·k + c·s` (`s` = ±1 by slot parity) is linear least squares, so the exact fit over any set of beats follows from `n, Σk, Σk², Σs, Σk·s, Σt, Σk·t, Σs·t`. The firmware keeps those sums per 1 s block of the stretch (64 B each, 61 blocks, 3.9 KB, fixed ring, re-referenced every 4096 beats so a long stretch keeps its precision). A beat enters a block only if it is accepted by the 6 s sliding fit's grid test and passes a leave-one-out outlier test against that fit's line before it joins (within 3.5 inlier sigmas and at least 1 sample; before the fit has a line, within 3 % of a half-period of the previous beat's grid step), and is past `settleS`. The sliding fit itself stays for per-beat residuals, outlier rejection, the paper strip and the instant values.
+
+| `avgLong` key | Definition |
+|---|---|
+| `rateSDay` | Rate from one solve of the summed blocks: the newest `max(ceil(avgS), 5)` complete blocks plus the block still filling, so between that many seconds and one second more of beats. `P` of the solve gives `(nominal / P - 1) · 86400`. `rateValid` follows the instant rule: the stretch spans 5 s (provisional until `settled`) and the span holds at least 8 beats. Nothing spans a cut: the sums are emptied by every cut, landmark change and analysis-off reset. The handover from unlock to drop times shifts the beats already summed by each side's mean (drop - unlock), like the fit's points; once the drop-timed beats alone cover 5 s the earlier blocks are discarded, because unlock timestamps scatter several times more than drop timestamps |
+| `beatErrorMs` | `2 × abs(c)` of the same solve (the drop-timed value once the fit runs on drop times). With `timingLandmark` = 1 and `beatErrorSource` `"unlock"` it is the shape-window median instead |
+| `rateUncertaintySDay` | ± in s/d: the standard error of the mean of the non-overlapping 10 s window rates inside the span (sample standard deviation of those rates divided by √n, n ≥ 2), as opentimegrapher reports it. Windows are 10 s wide (two 5 s groups of blocks), end on the newest complete second and step back 5 s; every second window, counting from the newest, is non-overlapping. Needs at least two of them, so `avgS` of about 20 s or more; `null` otherwise. It follows the watch's rate wander, so on a steady watch it is much wider than the fit's own scatter would give. In a test with ±1 s/d wander per 5 s and 60 s spans the span rate lay within it about 64 % of the time (400 seeds) |
+| `rateP5SDay` / `rateP95SDay` | 5th and 95th percentile (linear interpolation) of all window rates in the span, overlapping ones included. Need at least two windows, so `avgS` of about 15 s or more; `null` otherwise |
+| `beatsUsed` | Beats in the span solve; `0` while `rateValid` is `false`. A window needs at least half the beats expected in 10 s |
+| `beatsExpected` | Beats the span could hold at the locked nominal rate: the most beats a grid of the nominal half-period (`3600 / vphNearest` s) places in the closed interval from the start of the span's oldest block to the newest accepted beat, taken as `round(spanS / nominalHalfS) + 1` (the rounding gives half a beat of slack so the watch's own rate error cannot push `beatsUsed` over it; a clean stretch of 10 s at 21,600 A/h reads 61 of 61). The oldest block starts at the stretch start while the stretch is shorter than the span, later at a 1 s boundary of the stretch clock once `avgS` is the shorter, and never before the first beat after `settleS`. It is the denominator of a "540 of 600 beats" chip, with `beatsUsed` the numerator, so `beatsUsed <= beatsExpected` whenever both are nonzero (rejected beats, dropouts and knocks lower `beatsUsed`). `0` while `rateValid` is `false` (unlocked, `analysis` `"off"`, after a cut, or no valid span) |
+| `windowsUsed` / `windowsTotal` | Shape windows of the span that gave an amplitude on both sides, and all windows of the span that held a beat (drop landmark; `0` / `0` otherwise and while analysis is off). The same counters as the top-level `amplitudeWindows.used` / `.total` (one source, never different), placed here so the support chips of one reading ("540 of 600 beats", "4 of 15 windows") sit together under `avgLong` |
 
 **Shape windows (`timingLandmark` = 1, opentimegrapher M4 / M5 / M6).** The beats stage B timed at the drop are averaged per side (Tick / Tock) in 2 s windows laid end to end from the start of the stretch (a side needs at least 3 beats; plain mean of the aligned envelopes, where OTG uses a per-sample trimmed mean). On each averaged shape the drop is the half-height crossing of its rising edge, the unlock the half-height crossing of the first steady rise, and their distance the lift time of that side. `avgLong.amplitudeDeg` is then the median over the windows of the averaging span (`avgS`) of the mean of the two sides' amplitudes, and `amplitudeTickDeg` / `amplitudeTockDeg` the per-side medians. The window beat error is `BE_drop - lift_tick + lift_tock`; `beatErrorMs` and `avgLong.beatErrorMs` are the median over the windows. `instant.amplitudeDeg` and the per-beat `amplitudeDeg` of `getBeats` stay single-beat values. Before the first window closes, and with `timingLandmark` = 0, the previous per-tick figures apply. Nothing spans a cut, and `settleS` applies to windows too.
 
 Beat-error angle (opentimegrapher M5): `beatErrorAngleDeg` = `amplitudeDeg` × π × `vphNearest` / 7200 × `beatErrorMs` / 1000, in degrees. It puts beat errors of different amplitudes on one scale. Valid (`beatErrorAngleValid`) when `beatErrorValid`, `amplitudeValid` and a lock all hold. Each window carries it too: a rolling value is the mean of the per-tick angles in the window, with at least 2 contributing ticks.
 
-**Cuts.** A stretch is a run of accepted beats with no cut in it. A cut ends the stretch: the next one starts with an empty fit, empty rolling means and an empty amplitude history, and nothing is fitted or averaged across the cut. When the nominal rate changes the beat templates (`timingLandmark` = 1) are forgotten too. A cut is counted (`cuts`, `lastCut`) only if it ended a stretch that had beats. Reasons:
+**Cuts.** A stretch is a run of accepted beats with no cut in it. A cut ends the stretch: the next one starts with an empty fit, empty rolling means, an empty span fit and an empty amplitude history, and nothing is fitted or averaged across the cut. When the nominal rate changes the beat templates (`timingLandmark` = 1) are forgotten too. A cut is counted (`cuts`, `lastCut`) only if it ended a stretch that had beats. Reasons:
 
 | `lastCut` | Cut when |
 |---|---|
@@ -1052,7 +1080,7 @@ Beat-error angle (opentimegrapher M5): `beatErrorAngleDeg` = `amplitudeDeg` × �
 
 **No watch.** Over the last 10 s of the stretch (once it spans 5 s), the rule fires if fewer than half the expected beats were accepted, or if the RMS scatter of the beat times about the fit is at least 2 % of the nominal half-period (3.3 ms at 21,600 A/h). Rejected detections count in the scatter at their distance from the fit, and the worst 1 in 8 events are left out, so one knock, a short dropout or the stray detections of a real recording do not fire it. When it fires, `locked` becomes `false`, `vphNearest` `0`, the stretch is cut (`lastCut` = `"noWatch"`) and `state` reads `"noWatch"`. Lock can return through the normal path (four fresh intervals within 4 % of a standard rate); `state` leaves `"noWatch"` once a lock has held a stretch of 2 s.
 
-Rolling windows need ≥2 contributing samples per metric before `*Valid` is true. `samples` is the contributing tick count (max of the three metric counts).
+Rolling windows need ≥2 contributing samples per metric before `*Valid` is true. `samples` is the contributing tick count (max of the three metric counts). `avgLong.rateValid` and `avgLong.beatErrorValid` follow the span fit instead (above).
 
 ```json
 {
@@ -1075,6 +1103,7 @@ Rolling windows need ≥2 contributing samples per metric before `*Valid` is tru
   "jitterUs": 18.5,
   "dropTimedBeats": 0,
   "dropFallbacks": 0,
+  "knocksRejected": 0,
   "beatErrorSignedMs": 0.35,
   "beatErrorSource": "unlock",
   "amplitudeTickDeg": null,
@@ -1124,7 +1153,14 @@ Rolling windows need ≥2 contributing samples per metric before `*Valid` is tru
     "rateValid": true,
     "beatErrorValid": true,
     "amplitudeValid": true,
-    "beatErrorAngleValid": true
+    "beatErrorAngleValid": true,
+    "rateUncertaintySDay": null,
+    "rateP5SDay": null,
+    "rateP95SDay": null,
+    "beatsUsed": 77,
+    "beatsExpected": 78,
+    "windowsUsed": 0,
+    "windowsTotal": 0
   }
 }
 ```
@@ -1181,10 +1217,14 @@ Top level:
 | `analysis` | string | `"on"` or `"off"`. `"off"` in `usbMic` mode (§5.4): nothing is measured, `state` is `idle`, `reason` is `"USB Audio mode"`, `rateValid` is `false` and `motor` / `lcd` / `fork` are empty (`valid: false`, zeros). `mode` still shows the selected setting |
 | `measurementId` | uint32 | Identifies the current measurement. Increases by one on every (re)start (mode change, `quartzRestart`, a setting change that restarts the active mode, stream reset, source-rate or timebase change, sample loss, index gap); never repeats while the firmware runs (wraps after 2^32). A change means a new measurement: drop plots and pulse lists tied to the old one. Re-reading the same measurement, including a frozen `done` one, never changes it |
 | `reason` | string | Why the state is what it is (e.g. `"waiting for 3 pulses"`, `"two inhibition events seen"`); `""` when nothing to add. Display only |
-| `sourceHz` | Hz | Analysis sample rate (must be 48000 to measure) |
+| `sourceHz` | Hz | Analysis sample rate (48000 or 24000 to measure) |
 | `timebaseOk` | bool | Capture rate verified |
 | `elapsedS` | s | Signal time since the measurement started; frozen in `done` |
 | `gateS` / `forkHz` / `tsMethod` / `kSigma` | | Settings in effect (as in `getState.quartz`) |
+| `filter` | object | Motor front-end filter: `on` (true in motor mode while measuring, false in every other mode, mechanical included), `hpHz` (400), `lpfHz`, `notchHz`, `notchQ` (in effect; 0 = off) |
+| `runMode` / `completedRuns` | | Run mode in effect; measurements completed by `repeat` since the results were reset (mode, setting, stream or explicit restart; sample loss keeps them) |
+| `headline` | string | `"last"`: `rateSDay` / `rateValid` are the last complete result (`repeat`, once one exists); `"current"`: the running measurement |
+| `last` | object \| null | The last complete motor measurement in `repeat`: `measurementId`, `elapsedS`, `rateSDay`, `rateWithoutSDay`, `rateValid`, `inhibition`, `inhibitionPeriodS` (0 = none), `pulses`, `calPpm`, `reason`; `null` until one completes |
 | `sampleLossRestarts` | count | Capture sample-loss events (DMA overruns) that forced a restart since the mode was selected |
 | `rateSDay` | s/d, + = gaining | Headline rate, calibrated: motor = `motor.rateWithSDay`, LCD / fork = their phase-slope rate |
 | `rateValid` | bool | `rateSDay` is meaningful |
@@ -1222,6 +1262,8 @@ Top level:
 | `clipped` | bool | A LEFT sample hit the ADC rail since the start |
 | `clippedPulses` | count | Pulses whose group hit the rail |
 | `extraPulses` | count | Detection / correction bursts logged (fault indication, handoff §3.1) |
+| `gatedPulses` | count | Detected pulses the pulse gate dropped as interference (far below the typical peak); pulses still held by the gate's 2.5 s warm-up are not counted yet |
+| `secondLobe` | bool | Pulses are timed on their second lobe. Chosen once per measurement at the end of the gate warm-up, when the held pulses' median second/first lobe peak ratio is at least 1.5 (multi-lobe drive pulses, e.g. ±1.45 M then ∓2.5 M 0.33 ms later); otherwise the reference peak |
 | `noiseSigma` | ADC codes | Noise sigma after the 400 Hz high-pass; 0 until the detector has calibrated |
 | `threshold` | ADC codes | Detection threshold, `kSigma × noiseSigma` |
 | `peakSnr` | ratio | Median `peak / noiseSigma` over the recent pulses (≤ 16); 0 with no pulse |
@@ -1397,7 +1439,7 @@ The serial CLI shares `control_api` and is built only with `TG_SERIAL_CLI=1` (H7
 | **H4** | Browser smoke page [`hid/example.html`](hid/example.html) | done (host A/B soak still manual) |
 | **H5** | Quartz timing: `getState.quartz`, `getQuartz`, `getQuartzPulses`, `quartzRestart`, `quartz` / `quartzPulse` notifies, example page panel | done (additive; `v` stays 1) |
 | **H6** | Device mode, beats, pipeline, GPS detail, timebase log: `getDevice` / `setDevice` / `start` / `stop`, `getBeats` + `subscribe.beats`, `caps.pipeline`, `getGps`, `getTimebaseLog` / `clearTimebaseLog`, `setTimebase.logDeltaPpm`, new `hello.caps` keys, example page panel | done (additive; `v` stays 1) |
-| **H7** | BLE transport on Pico 2 W ([`BLE_CONTROL_PLANE.md`](BLE_CONTROL_PLANE.md)), control ownership (§4.6: `claim`, `getLink`, `getDiag`, `linkBusy`, `controlReleased`, `hello.link` / `hello.control`), serial CLI retired behind `TG_SERIAL_CLI` (CDC port kept) | in progress (additive; `v` stays 1) |
+| **H7** | BLE transport on Pico 2 W ([`BLE_CONTROL_PLANE.md`](BLE_CONTROL_PLANE.md)), control ownership (§4.6: `claim`, `getLink`, `getDiag`, `linkBusy`, `controlReleased`, `hello.link` / `hello.control`), serial CLI retired behind `TG_SERIAL_CLI` (CDC port kept) | implemented; Mac verified, iPad/soak open (additive; `v` stays 1) |
 
 ---
 

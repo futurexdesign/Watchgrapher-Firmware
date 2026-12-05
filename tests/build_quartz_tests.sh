@@ -60,10 +60,45 @@ echo "== units"
 if [[ "${QUARTZ_SKIP_VECTORS:-0}" == 1 ]]; then
   echo "== vectors, engine: SKIPPED (no docs/handoff/vectors/*.wav)"
 else
-  echo "== vectors"
+  echo "== vectors (engine defaults: LP8 15 kHz)"
   "$out/test_quartz_vectors" "$root/docs/handoff/vectors"
+  echo "== vectors (reference front end: HP4 only)"
+  "$out/test_quartz_vectors" "$root/docs/handoff/vectors" 14 reference
   echo "== engine"
   "$out/test_quartz_engine" "$root/docs/handoff/vectors"
+  # 24 kHz (PCM1808 at 512 fs, the current board): the same vectors resampled
+  # by scripts/decimate_vectors.py (numpy + scipy). The crystal vector is
+  # 96 kHz only, so the 24 kHz set has 13 rows.
+  py="${PYTHON:-python3}"
+  if "$py" -c "import numpy, scipy" 2>/dev/null; then
+    echo "== vectors, 24 kHz"
+    n24="$("$py" "$root/scripts/decimate_vectors.py" \
+      "$root/docs/handoff/vectors" "$out/vectors24")"
+    "$out/test_quartz_vectors" "$out/vectors24" "$n24"
+    echo "== engine, 24 kHz"
+    "$out/test_quartz_engine" "$out/vectors24"
+    # Interference, scripts/interference_vectors.py. The 26.5 kHz
+    # interferer as it folds at each rate (quartz pickup filter spec): 48 kHz
+    # 21.5 kHz at 20 and 200 noise sigmas, engine defaults (LP8 on); 24 kHz
+    # 2.5 kHz at 20 sigmas with the notch at 2.5 kHz, Q 20. (The pulse gate
+    # against the bench's 2.5 Hz spikes is tested in test_quartz_engine on a
+    # strong synthetic train: the §9 vectors' pulses are too weak to tell
+    # spikes of that size apart by amplitude.)
+    for spec in "48k-21k5-x20 vectors tone 21500 20" \
+                "48k-21k5-x200 vectors tone 21500 200" \
+                "24k-2k5-x20-notch vectors24 tone 2500 20 --notch 2500 20"; do
+      set -- $spec
+      name="$1"; base="$2"; shift 2
+      if [[ "$base" == vectors ]]; then base="$root/docs/handoff/vectors";
+      else base="$out/$base"; fi
+      echo "== vectors, interference $name"
+      nint="$("$py" "$root/scripts/interference_vectors.py" "$base" \
+        "$out/interference-$name" "$@")"
+      "$out/test_quartz_vectors" "$out/interference-$name" "$nint"
+    done
+  else
+    echo "== vectors, engine at 24 kHz: SKIPPED (needs numpy and scipy)"
+  fi
 fi
 echo "== hid json"
 "$out/test_hid_json"

@@ -12,22 +12,33 @@
  *   - the least-squares rate / beat-error window ({@link beat_fit_push}),
  *   - unlock→drop lift time → amplitude (Witschi {@code A = λ / (2 sin(π f
  *     t))}),
- *   - the rolling {@code avg_1s} / {@code avg_long} means,
+ *   - the rolling {@code avg_1s} mean and the {@code avg_long} amplitude,
+ *   - the {@code avg_long} rate and beat error as one span fit over the
+ *     accepted beats ({@link beat_span_t}: sufficient statistics per 1 s
+ *     block, item 5 of {@code docs/plans/TIMING_ENGINE_PLAN.md}), with the
+ *     uncertainty and 5-95 % spread from its 10 s windows,
  *   - cuts and the no-watch rule (item 4 of
  *     {@code docs/plans/TIMING_ENGINE_PLAN.md}),
  *   - the {@code beat_rate} block parameters ({@code liftAngle}, {@code vph},
  *     {@code calPpm}, {@code windowS}, {@code avgS}, {@code timingLandmark},
- *     {@code settleS}).
+ *     {@code settleS}, {@code knockRatio}),
+ *   - the knock gate (item 6): an event whose envelope energy is more than
+ *     {@code knockRatio} times the median of the last accepted beats' is
+ *     refused before it reaches the intervals, fit, span, windows and
+ *     templates, and counted in {@code dsp_beat_rate_t::knocks_rejected}. A
+ *     refused event still counts toward the no-watch rule as a miss. The gate
+ *     is off until 8 beats are accepted and opens after 4 refusals in a row.
  *
  * <b>Stretches and cuts.</b> A stretch is a run of accepted beats. A cut ends
- * it, and then the fit, the rolling means, the amplitude history and the
- * no-watch window start empty (the stage-B templates only when the nominal
- * rate changed). The reasons are {@link dsp_cut_reason_t}: more than 2 s
- * without an accepted beat, a timing jump (the fit's consecutive-reject
- * restart), a nominal rate change, a change of the timebase correction of more
- * than 0.5 ppm (or of its verification), a lost lock, the no-watch rule, and
- * the stream reset. A stretch gives no rate or beat error until it spans 5 s;
- * the readings are provisional until it spans 10 s ({@code settled}).
+ * it, and then the fit, the rolling means, the span fit's blocks, the
+ * amplitude history and the no-watch window start empty (the stage-B templates
+ * only when the nominal rate changed). The reasons are {@link
+ * dsp_cut_reason_t}: more than 2 s without an accepted beat, a timing jump (the
+ * fit's consecutive-reject restart), a nominal rate change, a change of the
+ * timebase correction of more than 0.5 ppm (or of its verification), a lost
+ * lock, the no-watch rule, and the stream reset. A stretch gives no rate or
+ * beat error until it spans 5 s; the readings are provisional until it spans 10
+ * s ({@code settled}).
  *
  * <b>No watch.</b> Over the last 10 s of a stretch of at least 5 s the rule
  * fires if fewer than half the expected beats were accepted or the RMS scatter
@@ -91,8 +102,8 @@
 
 /**
  * Restores default {@code beat_rate} parameters (lift angle 51°, auto A/h,
- * 6 s fit window, 10 s long average, unlock landmark, no settling), marks the
- * timebase verified, and clears all timing state via
+ * 6 s fit window, 10 s long average, hybrid drop timing, no settling), marks
+ * the timebase verified, and clears all timing state via
  * {@link beat_analysis_reset}.
  *
  * @see dsp_graph_init
@@ -188,8 +199,9 @@ void beat_analysis_get(dsp_beat_rate_t *out);
  * snake_case aliases): {@code liftAngle} 10..90°, {@code vph} 0 (auto) or
  * 3600..72000, {@code calPpm} (forwarded to {@link timebase_set} as a manual
  * calibration), {@code windowS} 2..30 s, {@code avgS} 1..60 s,
- * {@code timingLandmark} 0 or 1 and {@code settleS} 0..60 s (seconds after a
- * cut before samples enter the rolling means).
+ * {@code timingLandmark} 0 or 1, {@code settleS} 0..60 s (seconds after a
+ * cut before samples enter the rolling means) and {@code knockRatio} 0 (gate
+ * off) or 1.2..20.
  *
  * @param param Parameter name; {@code nullptr} is rejected.
  * @param value New value (caller has already rejected non-finite values).

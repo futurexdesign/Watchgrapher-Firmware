@@ -63,10 +63,18 @@ typedef struct {
   bool blocks_valid;
 } ui_quartz_t;
 
+/** Peak and RMS on the same linear full-scale basis as DSP metrics. */
+typedef struct {
+  float peak;
+  float rms;
+} ui_audio_level_t;
+
 typedef struct {
   bool streaming;  /**< Host is recording or the device runs standalone (capture
                       + DSP). */
   bool standalone; /**< Device mode is STANDALONE (else USB mic). */
+  ui_audio_level_t audio_in;  /**< Before the USB audio processing chain. */
+  ui_audio_level_t audio_out; /**< After the USB audio processing chain. */
   bool timebase_ok; /**< Capture rate verified (see dsp_graph_set_timebase). */
   bool locked;      /**< Beat locked to a nominal rate. */
   uint32_t vph;     /**< Nominal beats per hour when locked, else 0. */

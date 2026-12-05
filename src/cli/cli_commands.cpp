@@ -251,7 +251,8 @@ bool helpDspBlock(const char *name) {
   case DSP_BLOCK_EVENT_DETECT:
     Serial.println(F("  Analysis: opens a window on impulsive peaks above noise*threshold."));
     Serial.println(F("  Feeds event_log and beat_rate. Does not change PCM."));
-    Serial.println(F("  Params: threshold (1..100, x noise), preroll_ms (0..100), tail_ms (1..200)"));
+    Serial.println(F("  Params: threshold (1..100, x noise), preroll_ms (0..100), tail_ms (1..200),"));
+    Serial.println(F("    detect_source (0 raw |x|, 1 1.5 kHz high-pass envelope; default 0)"));
     Serial.println(F("  Alias: event. Usage: dsp set event threshold 6"));
     break;
   case DSP_BLOCK_BEAT_RATE:
@@ -265,6 +266,8 @@ bool helpDspBlock(const char *name) {
         F("    timing_landmark (0 unlock, 1 drop timed by beat template),"));
     Serial.println(
         F("    settle_s (0..60 s after a cut before the averages),"));
+    Serial.println(F("    knock_ratio (0 or 1.2..20; refuse beats above this x the median"));
+    Serial.println(F("      energy of accepted beats, default 2.3; 0 = knock gate off),"));
     Serial.println(F("    cal_ppm (-1000..1000 clock error; same as 'timebase set')"));
     Serial.println(F("  Alias: beat, rate, vph. Usage: dsp beat  |  dsp set beat lift_angle 52"));
     break;
@@ -303,6 +306,13 @@ bool helpDspBlock(const char *name) {
     Serial.println(F("  Analysis: 512-point real FFT; reports top tonal peaks."));
     Serial.println(F("  Params: stride (1..16 FFT fills between updates). Read via dsp spectrum."));
     Serial.println(F("  Alias: fft, spec. Usage: dsp on spectrum  |  dsp spectrum"));
+    break;
+  case DSP_BLOCK_DETECT_FILTER:
+    Serial.println(F("  Analysis: own notch + 65-tap FIR in front of noise_floor and event_detect"));
+    Serial.println(F("  (never the process-path blocks; PCM and the meters stay raw). Off by default;"));
+    Serial.println(F("  off = the detector sees the raw input. Delay compensated (32 samples)."));
+    Serial.println(F("  Params: notch_hz (0, 50 or 60), preset (0=bypass 1=wide 2=med 3=narrow)"));
+    Serial.println(F("  Alias: dfilter. Usage: dsp set detect_filter notch_hz 60  |  dsp on detect_filter"));
     break;
   default:
     break;
@@ -344,7 +354,8 @@ void helpDspSub(const char *sub) {
     Serial.println(F("CLI: dsp off|disable <block>   — disable"));
     Serial.println(F("  Process: notch filter fir soft_gate gain agc limiter"));
     Serial.println(
-        F("  Analysis: level_meter event_detect beat_rate noise spectrum"));
+        F("  Analysis: level_meter event_detect beat_rate noise spectrum "
+          "detect_filter"));
     return;
   }
   if (equalsIgnoreCase(sub, "get") || equalsIgnoreCase(sub, "set")) {
@@ -353,7 +364,9 @@ void helpDspSub(const char *sub) {
     Serial.println(F("  Shortcuts: dsp set gain 12  |  dsp set notch 60  |  dsp set fir preset 1"));
     Serial.println(F("  gain: db"));
     Serial.println(F("  filter_bank / fir_bank: preset (0..3)"));
-    Serial.println(F("  event_detect: threshold, preroll_ms, tail_ms"));
+    Serial.println(F("  event_detect: threshold, preroll_ms, tail_ms, detect_source"));
+    Serial.println(F("  detect_filter: notch_hz (0|50|60), preset (0..3)"));
+    Serial.println(F("  beat_rate: knock_ratio (0|1.2..20), see dsp help beat_rate"));
     Serial.println(F("  notch: hz|freq (50|60)"));
     Serial.println(F("  agc: target, tau_s  (gain_db read-only)"));
     Serial.println(F("  soft_gate: floor_db, attack_ms, release_ms"));
@@ -1644,10 +1657,12 @@ void printQuartzMotor(const dsp_quartz_motor_t &m) {
                   static_cast<double>(m.noise_sigma),
                   static_cast<double>(m.threshold),
                   static_cast<double>(m.peak_snr));
-  quartzPrintLine("CLI: quartz motor extras=%lu clipped=%s clipped_pulses=%lu",
+  quartzPrintLine("CLI: quartz motor extras=%lu clipped=%s clipped_pulses=%lu "
+                  "gated_pulses=%lu",
                   static_cast<unsigned long>(m.extra_pulses),
                   m.clipped ? "yes" : "no",
-                  static_cast<unsigned long>(m.clipped_pulses));
+                  static_cast<unsigned long>(m.clipped_pulses),
+                  static_cast<unsigned long>(m.gated_pulses));
   if (m.extra_pulses > 0u) {
     quartzPrintLine("CLI: quartz fault: %lu detection/correction pulse(s) "
                     "(log as fault indication)",
@@ -1743,10 +1758,29 @@ void quartzStatus(int, char **) {
     return; /* The headline already says why (no quartz engine). */
   }
   char hz[12];
-  quartzPrintLine("CLI: quartz params ts=%s ksigma=%.1f fork_hz=%s",
+  quartzPrintLine("CLI: quartz params ts=%s ksigma=%.1f fork_hz=%s run=%s",
                   control_api_quartz_ts_method_name(q.ts_method),
                   static_cast<double>(q.k_sigma),
-                  quartzFormatHz(q.fork_hz, hz, sizeof(hz)));
+                  quartzFormatHz(q.fork_hz, hz, sizeof(hz)),
+                  control_api_quartz_run_mode_name(q.run_mode));
+  if (q.last.valid) {
+    quartzPrintLine("CLI: quartz last id=%lu elapsed_s=%.1f rate=%+.3f "
+                    "raw=%+.3f period_s=%.0f pulses=%lu runs=%lu (%s)",
+                    static_cast<unsigned long>(q.last.measurement_id),
+                    static_cast<double>(q.last.elapsed_s),
+                    static_cast<double>(q.last.rate_s_day),
+                    static_cast<double>(q.last.rate_without_s_day),
+                    static_cast<double>(q.last.inhibition_period_s),
+                    static_cast<unsigned long>(q.last.pulses),
+                    static_cast<unsigned long>(q.completed_runs),
+                    q.last.reason);
+  }
+  quartzPrintLine("CLI: quartz filter=%s hp_hz=400 lpf_hz=%.0f notch_hz=%.0f "
+                  "notch_q=%.1f pulse_gate=%.2f",
+                  q.filter_on ? "on" : "off", static_cast<double>(q.lpf_hz),
+                  static_cast<double>(q.notch_hz),
+                  static_cast<double>(q.notch_q),
+                  static_cast<double>(q.pulse_gate));
   quartzPrintLine("CLI: quartz cal_ppm=%.3f cal_source=%s calibrated=%s",
                   static_cast<double>(q.cal_ppm), q.cal_source,
                   q.calibrated ? "yes" : "no");
@@ -1764,8 +1798,11 @@ void quartzStatus(int, char **) {
                      "(see status)"));
     return;
   case DSP_QUARTZ_STATE_UNSUPPORTED_RATE:
-    quartzPrintLine("CLI: tip: quartz timing needs a verified %lu Hz capture",
-                    static_cast<unsigned long>(quartz::engine::kRateHz));
+    quartzPrintLine("CLI: tip: quartz timing needs a verified %lu or %lu Hz "
+                    "capture (src_hz=%lu)",
+                    static_cast<unsigned long>(quartz::engine::kRate48kHz),
+                    static_cast<unsigned long>(quartz::engine::kRate24kHz),
+                    static_cast<unsigned long>(q.source_hz));
     return;
   default:
     break;
@@ -1913,6 +1950,57 @@ void printQuartzTsUsage() {
         static_cast<dsp_quartz_ts_method_t>(i)));
   }
   Serial.print(']');
+}
+
+/** Prints the runMode usage tail. */
+void printQuartzRunUsage() {
+  Serial.print(F("quartz run ["));
+  for (int i = 0; i < static_cast<int>(DSP_QUARTZ_RUN_COUNT); i++) {
+    if (i > 0) {
+      Serial.print('|');
+    }
+    Serial.print(control_api_quartz_run_mode_name(
+        static_cast<dsp_quartz_run_mode_t>(i)));
+  }
+  Serial.print(']');
+}
+
+/** @return The current capture rate for range text (48 kHz when unknown). */
+float quartzRangeFs() {
+  dsp_quartz_t q{};
+  control_api_get_quartz(&q);
+  return static_cast<float>(q.source_hz != 0u ? q.source_hz
+                                              : quartz::engine::kRate48kHz);
+}
+
+/** Prints the lpfHz usage tail (upper limit at the current rate). */
+void printQuartzLpfUsage() {
+  quartzPrint("quartz lpf <0|%g..%g>",
+              static_cast<double>(quartz::engine::kLpfMinHz),
+              static_cast<double>(quartz::engine::kLpfMaxFraction *
+                                  quartzRangeFs()));
+}
+
+/** Prints the notchHz usage tail (upper limit at the current rate). */
+void printQuartzNotchUsage() {
+  quartzPrint("quartz notch <0|%g..%g>",
+              static_cast<double>(quartz::engine::kNotchMinHz),
+              static_cast<double>(quartz::engine::kNotchMaxFraction *
+                                  quartzRangeFs()));
+}
+
+/** Prints the notchQ usage tail. */
+void printQuartzNotchQUsage() {
+  quartzPrint("quartz notchq <%g..%g>",
+              static_cast<double>(quartz::engine::kNotchQMin),
+              static_cast<double>(quartz::engine::kNotchQMax));
+}
+
+/** Prints the pulseGate usage tail. */
+void printQuartzPGateUsage() {
+  quartzPrint("quartz pgate <0|%g..%g>",
+              static_cast<double>(quartz::engine::kPulseGateMin),
+              static_cast<double>(quartz::engine::kPulseGateMax));
 }
 
 /** Prints the kSigma usage tail (range from the engine constants). */
@@ -2066,6 +2154,41 @@ void quartzFork(int argc, char **argv) {
   return false;
 }
 
+/** Parses a run-mode name or its number (the engine checks the range). */
+[[nodiscard]] bool parseQuartzRun(const char *s, float &out) {
+  const dsp_quartz_run_mode_t m = control_api_quartz_run_mode_from_name(s);
+  if (m < DSP_QUARTZ_RUN_COUNT) {
+    out = static_cast<float>(m);
+    return true;
+  }
+  long v = 0;
+  if (parseLong(s, v)) {
+    out = static_cast<float>(v);
+    return true;
+  }
+  return false;
+}
+
+/**
+ * {@code quartz run [single|repeat|continuous]}: shows or sets the motor
+ * run mode.
+ *
+ * @param argc Argument count, {@code argv[0]} = "run".
+ * @param argv Arguments.
+ */
+void quartzRun(int argc, char **argv) {
+  float before = 0.f;
+  float after = 0.f;
+  if (!quartzGetSet("runMode", argc, argv, parseQuartzRun,
+                    printQuartzRunUsage, before, after)) {
+    return;
+  }
+  Serial.print(F("CLI: quartz run="));
+  Serial.print(control_api_quartz_run_mode_name(
+      static_cast<dsp_quartz_run_mode_t>(static_cast<int>(after))));
+  printQuartzSetNote(after != before, DSP_QUARTZ_MODE_MOTOR);
+}
+
 /**
  * {@code quartz ts [threshold|xcorr]}: shows or sets the motor timestamp
  * method.
@@ -2103,6 +2226,88 @@ void quartzKSigma(int argc, char **argv) {
   Serial.print(F("CLI: quartz ksigma="));
   Serial.print(k, 1);
   printQuartzSetNote(k != before, DSP_QUARTZ_MODE_MOTOR);
+}
+
+/**
+ * {@code quartz lpf [<Hz>]}: shows or sets the motor LP8 corner (0 = off).
+ *
+ * @param argc Argument count, {@code argv[0]} = "lpf".
+ * @param argv Arguments.
+ */
+void quartzLpf(int argc, char **argv) {
+  float before = 0.f;
+  float v = 0.f;
+  if (!quartzGetSet("lpfHz", argc, argv, quartzParseNumber,
+                    printQuartzLpfUsage, before, v)) {
+    return;
+  }
+  Serial.print(F("CLI: quartz lpf_hz="));
+  Serial.print(v, 0);
+  if (v == 0.f) {
+    Serial.print(F(" (off)"));
+  }
+  printQuartzSetNote(v != before, DSP_QUARTZ_MODE_MOTOR);
+}
+
+/**
+ * {@code quartz notch [<Hz>]}: shows or sets the motor notch centre
+ * (0 = off).
+ *
+ * @param argc Argument count, {@code argv[0]} = "notch".
+ * @param argv Arguments.
+ */
+void quartzNotch(int argc, char **argv) {
+  float before = 0.f;
+  float v = 0.f;
+  if (!quartzGetSet("notchHz", argc, argv, quartzParseNumber,
+                    printQuartzNotchUsage, before, v)) {
+    return;
+  }
+  Serial.print(F("CLI: quartz notch_hz="));
+  Serial.print(v, 0);
+  if (v == 0.f) {
+    Serial.print(F(" (off)"));
+  }
+  printQuartzSetNote(v != before, DSP_QUARTZ_MODE_MOTOR);
+}
+
+/**
+ * {@code quartz notchq [<Q>]}: shows or sets the motor notch Q.
+ *
+ * @param argc Argument count, {@code argv[0]} = "notchq".
+ * @param argv Arguments.
+ */
+void quartzNotchQ(int argc, char **argv) {
+  float before = 0.f;
+  float v = 0.f;
+  if (!quartzGetSet("notchQ", argc, argv, quartzParseNumber,
+                    printQuartzNotchQUsage, before, v)) {
+    return;
+  }
+  Serial.print(F("CLI: quartz notch_q="));
+  Serial.print(v, 1);
+  printQuartzSetNote(v != before, DSP_QUARTZ_MODE_MOTOR);
+}
+
+/**
+ * {@code quartz pgate [<ratio>]}: shows or sets the motor pulse gate.
+ *
+ * @param argc Argument count, {@code argv[0]} = "pgate".
+ * @param argv Arguments.
+ */
+void quartzPGate(int argc, char **argv) {
+  float before = 0.f;
+  float v = 0.f;
+  if (!quartzGetSet("pulseGate", argc, argv, quartzParseNumber,
+                    printQuartzPGateUsage, before, v)) {
+    return;
+  }
+  Serial.print(F("CLI: quartz pulse_gate="));
+  Serial.print(v, 2);
+  if (v == 0.f) {
+    Serial.print(F(" (off)"));
+  }
+  printQuartzSetNote(v != before, DSP_QUARTZ_MODE_MOTOR);
 }
 
 /**
@@ -2173,7 +2378,8 @@ void quartzPulses(int argc, char **argv) {
 /** Overview for {@code help quartz} / {@code quartz help}. */
 void helpQuartz(void) {
   Serial.println(F("  Quartz-watch timing on the PCM1808 build. Needs a verified"));
-  Serial.println(F("  48 kHz capture. Rates in s/d, + = watch gains, corrected by"));
+  Serial.println(F("  48 or 24 kHz capture (24 kHz: motor less precise, xcorr"));
+  Serial.println(F("  default). Rates in s/d, + = watch gains, corrected by"));
   Serial.println(F("  the timebase ppm (UNCAL until one is set: see 'help timebase')."));
   Serial.println(F("  Modes (one at a time; the mechanical beat path always runs):"));
   Serial.println(F("    mechanical  quartz timing off (default at boot)"));
@@ -2186,7 +2392,12 @@ void helpQuartz(void) {
   Serial.println(F("    gate [0|auto|<s>]      Motor gate: auto = until 2 inhibition events"));
   Serial.println(F("    fork [<Hz>]            Tuning-fork nominal frequency"));
   Serial.println(F("    ts [threshold|xcorr]   Motor timestamp method"));
+  Serial.println(F("    run [single|repeat|continuous]  Motor run mode at the gate"));
   Serial.println(F("    ksigma [<n>]           Motor detection threshold (noise sigmas)"));
+  Serial.println(F("    lpf [<Hz>]             Motor low-pass corner (0 = off)"));
+  Serial.println(F("    notch [<Hz>]           Motor notch centre (0 = off)"));
+  Serial.println(F("    notchq [<Q>]           Motor notch Q"));
+  Serial.println(F("    pgate [<ratio>]        Motor pulse gate (0 = off)"));
   Serial.println(F("    restart                New measurement (alias: reset)"));
   Serial.println(F("    pulses [n]             Recent motor pulses"));
   Serial.println(F("    help [<sub>|inhibition|jumpers]"));
@@ -2233,7 +2444,7 @@ void helpQuartzMode(void) {
   Serial.println(F("    lcd         LCD digital: drive on RIGHT (capacitive, JP2 open);"));
   Serial.println(F("                oscillator rate, cannot see inhibition"));
   Serial.println(F("    fork        tuning fork on LEFT at 'quartz fork' Hz"));
-  Serial.println(F("  The state stays waitTimebase / unsupportedRate until a 48 kHz"));
+  Serial.println(F("  The state stays waitTimebase / unsupportedRate until a 48/24 kHz"));
   Serial.println(F("  capture is verified. Builds without PCM1808 accept only mechanical."));
   Serial.println(F("  Examples:"));
   Serial.println(F("    quartz mode           # show"));
@@ -2286,6 +2497,19 @@ void helpQuartzFork(void) {
 }
 
 /** Help for {@code quartz ts}. */
+void helpQuartzRun(void) {
+  Serial.println(F("CLI: quartz run [single|repeat|continuous]   (alias: runmode; 0|1|2)"));
+  Serial.println(F("  What a motor measurement does when its gate is reached:"));
+  Serial.println(F("    single      freeze (state done) until 'quartz restart'"));
+  Serial.println(F("    repeat      keep the result as 'last' and start the next"));
+  Serial.println(F("                measurement; the headline shows the last"));
+  Serial.println(F("                complete result (default)"));
+  Serial.println(F("    continuous  ignore the gate; one measurement keeps refining"));
+  Serial.println(F("  LCD and fork have no gate and always run. Changing it in motor"));
+  Serial.println(F("  mode restarts the measurement and clears the last result."));
+  Serial.println(F("  Examples: quartz run | quartz run continuous"));
+}
+
 void helpQuartzTs(void) {
   Serial.println(F("CLI: quartz ts [threshold|xcorr]   (alias: tsmethod; 0|1)"));
   Serial.println(F("  How each motor pulse's leading edge is timed (handoff 4)."));
@@ -2311,6 +2535,54 @@ void helpQuartzKSigma(void) {
   Serial.println(F("  if noise makes false pulses. Near 4, noise alone crosses it."));
   Serial.println(F("  Changing it in motor mode restarts the measurement."));
   Serial.println(F("  Examples: quartz ksigma | quartz ksigma 6"));
+}
+
+/** Help for {@code quartz lpf}. */
+void helpQuartzLpf(void) {
+  Serial.println(F("CLI: quartz lpf [<Hz>]   (alias: lpf_hz)"));
+  Serial.println(F("  Motor front-end low-pass: 8th-order Butterworth after the 400 Hz"));
+  Serial.println(F("  high-pass, so interference above the pulse band (a 26.5 kHz"));
+  Serial.println(F("  switcher folds to 21.5 kHz at 48 kHz) cannot raise the threshold."));
+  Serial.print(F("  0 = off, else "));
+  printQuartzLpfUsage();
+  Serial.println();
+  Serial.println(F("  Default 15000 at 48 kHz, off at 24 kHz. With it on, the default"));
+  Serial.println(F("  timestamp method is xcorr (threshold loses precision behind it)."));
+  Serial.println(F("  Motor mode only; changing it there restarts the measurement."));
+  Serial.println(F("  Examples: quartz lpf | quartz lpf 0 | quartz lpf 15000"));
+}
+
+/** Help for {@code quartz notch}. */
+void helpQuartzNotch(void) {
+  Serial.println(F("CLI: quartz notch [<Hz>]   (alias: notch_hz)"));
+  Serial.println(F("  Motor front-end notch for an interferer inside the pulse band."));
+  Serial.print(F("  0 = off (default), else "));
+  printQuartzNotchUsage();
+  Serial.println();
+  Serial.println(F("  Width is notch/Q; detection waits max(50 ms, 10 Q/(pi f)) to settle."));
+  Serial.println(F("  Examples: quartz notch 2500 | quartz notch 0"));
+}
+
+/** Help for {@code quartz notchq}. */
+void helpQuartzNotchQ(void) {
+  Serial.println(F("CLI: quartz notchq [<Q>]   (alias: notch_q)"));
+  Serial.print(F("  Notch quality factor, default 20: "));
+  printQuartzNotchQUsage();
+  Serial.println();
+  Serial.println(F("  Examples: quartz notchq | quartz notchq 10"));
+}
+
+/** Help for {@code quartz pgate}. */
+void helpQuartzPGate(void) {
+  Serial.println(F("CLI: quartz pgate [<ratio>]   (aliases: pulse_gate, pulsegate)"));
+  Serial.println(F("  Motor pulse gate: drops a detected pulse whose peak is below"));
+  Serial.println(F("  <ratio> x the typical peak (median of the last 8 kept). Stepper"));
+  Serial.println(F("  pulses are all alike, so a much smaller one is interference."));
+  Serial.println(F("  The first 2.5 s of pulses are held to pick the reference."));
+  Serial.print(F("  Default 0.25, 0 = off, else "));
+  printQuartzPGateUsage();
+  Serial.println();
+  Serial.println(F("  'quartz status' shows gated_pulses. Examples: quartz pgate 0.3"));
 }
 
 /** Help for {@code quartz restart}. */
@@ -2388,13 +2660,18 @@ struct QuartzSubcommand {
 };
 
 /** {@code quartz} subcommands and help topics, in help order. */
-constexpr std::array<QuartzSubcommand, 10> kQuartzSubcommands{{
+constexpr std::array<QuartzSubcommand, 15> kQuartzSubcommands{{
     {"status", nullptr, quartzStatus, helpQuartzStatus},
     {"mode", nullptr, quartzMode, helpQuartzMode},
     {"gate", nullptr, quartzGate, helpQuartzGate},
     {"fork", nullptr, quartzFork, helpQuartzFork},
     {"ts", "tsmethod", quartzTs, helpQuartzTs},
+    {"run", "runmode", quartzRun, helpQuartzRun},
     {"ksigma", "k_sigma", quartzKSigma, helpQuartzKSigma},
+    {"lpf", "lpf_hz", quartzLpf, helpQuartzLpf},
+    {"notch", "notch_hz", quartzNotch, helpQuartzNotch},
+    {"notchq", "notch_q", quartzNotchQ, helpQuartzNotchQ},
+    {"pgate", "pulse_gate", quartzPGate, helpQuartzPGate},
     {"restart", "reset", quartzRestart, helpQuartzRestart},
     {"pulses", nullptr, quartzPulses, helpQuartzPulses},
     {"inhibition", nullptr, nullptr, helpQuartzInhibition},
@@ -2642,7 +2919,8 @@ static const CliCommand kCommands[] = {
        "spectrum|errors|help"),
      helpDsp},
     {"quartz", "qz", cmdQuartz, F("Quartz watch timing: motor / LCD / fork"),
-     F("quartz [status|mode|gate|fork|ts|ksigma|restart|pulses|help] [arg]"),
+     F("quartz [status|mode|gate|fork|ts|run|ksigma|lpf|notch|notchq|pgate|"
+       "restart|pulses|help] [arg]"),
      helpQuartz},
 };
 

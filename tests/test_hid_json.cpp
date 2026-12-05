@@ -56,6 +56,9 @@ const char *control_api_quartz_ts_method_name(dsp_quartz_ts_method_t m) {
   return quartz::engine::ts_method_name(m);
 }
 
+const char *control_api_quartz_run_mode_name(dsp_quartz_run_mode_t m) {
+  return quartz::engine::run_mode_name(m);
+}
 const char *control_api_quartz_lcd_status_name(dsp_quartz_lcd_status_t s) {
   return quartz::engine::lcd_status_name(s);
 }
@@ -272,6 +275,19 @@ dsp_quartz_t worst_case(dsp_quartz_mode_t mode) {
   q.cal_source = "manual";
   q.calibrated = false;
   q.measurement_id = kU;
+  q.filter_on = false;
+  q.lpf_hz = q.notch_hz = q.notch_q = q.pulse_gate = kF;
+  q.run_mode = DSP_QUARTZ_RUN_CONTINUOUS; /* the longest name */
+  q.completed_runs = kU;
+  q.headline_from_last = false;           /* "current" is the longer */
+  q.last.valid = true;
+  q.last.measurement_id = kU;
+  q.last.elapsed_s = q.last.rate_s_day = q.last.rate_without_s_day = kF;
+  q.last.rate_valid = false;
+  q.last.inhibition = DSP_QUARTZ_INHIB_MAY_INCLUDE_INHIBITION;
+  q.last.inhibition_period_s = q.last.cal_ppm = kF;
+  q.last.pulses = kU;
+  q.last.reason = kLongReason.c_str();
   /* Named fields (booleans false = the longer literal), so fields appended
    * to dsp_quartz_motor_t later cannot shift these values. */
   auto &m = q.motor;
@@ -1479,9 +1495,48 @@ int main() {
   /* Realistic snapshot, printed for the docs. */
   {
     char buf[kMaxJson];
-    const int n =
-        hid_json::encode_quartz(buf, sizeof(buf), 0, realistic_motor());
+    auto rm = realistic_motor();
+    rm.filter_on = true;
+    rm.lpf_hz = 15000.f;
+    rm.notch_q = 20.f;
+    rm.pulse_gate = 0.25f;
+    rm.motor.gated_pulses = 75u;
+    const int n = hid_json::encode_quartz(buf, sizeof(buf), 0, rm);
+    check(std::strstr(buf, "\"pulseGate\":0.25,") != nullptr &&
+              std::strstr(buf, "\"gatedPulses\":75,\"secondLobe\":false,") !=
+                  nullptr,
+          "pulse gate and lobe encoded");
+    check(std::strstr(buf, "\"runMode\":\"single\",\"completedRuns\":0,"
+                           "\"headline\":\"current\"") != nullptr &&
+              std::strstr(buf, "\"last\":null}") != nullptr,
+          "run mode encoded, no last result");
+    rm.run_mode = DSP_QUARTZ_RUN_REPEAT;
+    rm.completed_runs = 2u;
+    rm.headline_from_last = true;
+    rm.last.valid = true;
+    rm.last.measurement_id = 6u;
+    rm.last.elapsed_s = 20.f;
+    rm.last.rate_s_day = 0.25f;
+    rm.last.rate_valid = true;
+    rm.last.inhibition = DSP_QUARTZ_INHIB_CORRECTED;
+    rm.last.inhibition_period_s = 10.f;
+    rm.last.pulses = 19u;
+    rm.last.reason = "two inhibition events seen";
+    char b2[kMaxJson];
+    const int n2 = hid_json::encode_quartz(b2, sizeof(b2), 0, rm);
+    check(n2 > 0 && is_json(b2) &&
+              std::strstr(b2, "\"headline\":\"last\"") != nullptr &&
+              std::strstr(b2, "\"last\":{\"measurementId\":6,\"elapsedS\":20,"
+                              "\"rateSDay\":0.25,") != nullptr &&
+              std::strstr(b2, "\"inhibition\":\"corrected\","
+                              "\"inhibitionPeriodS\":10,\"pulses\":19,") !=
+                  nullptr,
+          "last result encoded");
     check(n > 0 && is_json(buf), "realistic motor");
+    check(std::strstr(buf, "\"filter\":{\"on\":true,\"hpHz\":400,"
+                           "\"lpfHz\":15000,\"notchHz\":0,\"notchQ\":20}") !=
+              nullptr,
+          "motor filter encoded");
     check(std::strstr(buf, "\"measurementId\":7,") != nullptr,
           "measurementId encoded");
     check(std::strstr(buf, "\"rebuilding\":true") != nullptr,
@@ -1531,6 +1586,11 @@ int main() {
     const auto q = worst_case(DSP_QUARTZ_MODE_MECHANICAL);
     const int n = hid_json::encode_quartz_settings(buf, sizeof(buf), 0, q);
     check(n > 0 && is_json(buf), "settings object");
+    check(std::strstr(buf, "\"lpfHz\":") != nullptr &&
+              std::strstr(buf, "\"notchHz\":") != nullptr &&
+              std::strstr(buf, "\"notchQ\":") != nullptr &&
+              std::strstr(buf, "\"pulseGate\":") != nullptr,
+          "settings carry lpfHz, notchHz, notchQ, pulseGate");
     std::printf("getState quartz object worst case: %d bytes\n", n);
   }
 

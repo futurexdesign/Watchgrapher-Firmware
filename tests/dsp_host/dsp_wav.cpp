@@ -11,17 +11,22 @@
  * advances by 240 per block; source rate 48 kHz, timebase verified.
  *
  * Usage: dsp_wav file.wav [--loops N] [--lift DEG] [--avg S] [--every S]
- *                         [--timing unlock|drop] [--settle S]
+ *                         [--timing unlock|drop] [--timing-at S] [--settle S]
  *                         [--ppm-at S,PPM] [--mode usb|standalone]
- *                         [--mode-at S,usb|standalone] [--beats] [--metrics]
+ *                         [--mode-at S,usb|standalone] [--detect-source raw|env]
+ *                         [--knock-ratio R] [--detect-filter NOTCH,PRESET[,off]]
+ *                         [--detect-filter-at S,NOTCH,PRESET]
+ *                         [--detect-filter-off-at S] [--beats] [--metrics]
  * Input: mono 16-bit PCM or 32-bit float WAV at 48 kHz. Output: one JSON line
  * per --every seconds of signal, then one summary line.
  *
  * {@code --beats} also prints one {@code {"beat":{...}}} line per recorded
  * beat. {@code --metrics} adds a final Result line (method "firmware") in the
  * shared format of docs/plans/TIMING_ENGINE_PLAN.md section 2 (T0b), read by
- * scripts/synth_clips/compare.py. {@code --timing drop} sets the
- * {@code timingLandmark} parameter (stage B, tick_shape.h); with
+ * scripts/synth_clips/compare.py. {@code --timing} overrides the firmware's
+ * hybrid drop default for {@code timingLandmark} (stage B, tick_shape.h). With
+ * {@code --timing-at S}, the harness enables drop timing at S seconds into
+ * the signal, leaving the source and detector running. With
  * {@code --metrics} a {@code {"tick_shape":{...}}} line with the stage-B
  * counters precedes the Result line. {@code --settle} sets the {@code settleS}
  * parameter; {@code --ppm-at S,PPM} sets the clock correction to PPM once the
@@ -32,6 +37,15 @@
  * {@code tick_shape_profile} line with {@code --metrics}. Stage timings are
  * host wall-clock nanoseconds and each peak identifies its block by the
  * first source sample in the looped recording.
+ *
+ * Detection front end (item 6): {@code --detect-source raw|env} sets
+ * {@code eventDetect.detectSource} (the firmware default is the envelope),
+ * {@code --knock-ratio R} sets {@code beatRate.knockRatio} (0 = gate off),
+ * {@code --detect-filter NOTCH,PRESET} sets the {@code detectFilter} params and
+ * enables the block from the start (a third item {@code off} stores the params
+ * and leaves the block disabled), {@code --detect-filter-at S,NOTCH,PRESET}
+ * does so once the signal reaches S seconds and {@code --detect-filter-off-at S}
+ * disables it again. The summary carries {@code knocksRejected}.
  *
  * {@code --mode usb} runs the graph as in USB microphone mode
  * ({@code dsp_graph_set_analysis(false)}: tick detection and the A/h lock
@@ -57,6 +71,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -148,11 +163,43 @@ bool load_wav(const char *path, std::vector<float> *out, std::string *err) {
   return false;
 }
 
+/**
+ * Formats the span-fit fields of an {@code avgLong} window as JSON members
+ * (no braces): uncertainty and spread as numbers or {@code null}, and the
+ * beats behind the rate.
+ *
+ * @param w The window (the {@code avg_long} of {@code getBeat}).
+ * @param buf Destination.
+ * @param len Capacity of {@code buf}.
+ */
+void format_span_fields(const dsp_beat_timing_window_t &w, char *buf,
+                        size_t len) {
+  char unc[32], p5[32], p95[32];
+  const auto num = [](char *dst, size_t n, bool valid, float v) {
+    if (valid) {
+      std::snprintf(dst, n, "%.4f", static_cast<double>(v));
+    } else {
+      std::snprintf(dst, n, "null");
+    }
+  };
+  num(unc, sizeof(unc), w.rate_uncertainty_valid, w.rate_uncertainty_s_day);
+  num(p5, sizeof(p5), w.rate_spread_valid, w.rate_p5_s_day);
+  num(p95, sizeof(p95), w.rate_spread_valid, w.rate_p95_s_day);
+  std::snprintf(buf, len,
+                "\"rateUncertaintySDay\":%s,\"rateP5SDay\":%s,"
+                "\"rateP95SDay\":%s,\"beatsUsed\":%u,\"beatsExpected\":%u,"
+                "\"windowsUsed\":%u,\"windowsTotal\":%u",
+                unc, p5, p95, w.beats_used, w.beats_expected, w.windows_used,
+                w.windows_total);
+}
+
 /** Prints one {@code getBeat}-style JSON line for the current state. */
 void print_beat(double t_s) {
   dsp_beat_rate_t b;
   dsp_graph_get_beat(&b);
   const auto &a = b.avg_long;
+  char span[256];
+  format_span_fields(a, span, sizeof(span));
   std::printf(
       "{\"t\":%.2f,\"locked\":%s,\"state\":\"%s\",\"analysis\":\"%s\","
       "\"cuts\":%u,"
@@ -161,7 +208,7 @@ void print_beat(double t_s) {
       "\"vphNearest\":%u,\"rateSDay\":%.3f,"
       "\"avgLong\":{\"rateSDay\":%.3f,\"rateValid\":%s,\"beatErrorMs\":%.3f,"
       "\"beatErrorValid\":%s,\"amplitudeDeg\":%.1f,\"amplitudeValid\":%s,"
-      "\"samples\":%u},\"liftTimeMs\":%.3f,\"eventsSeen\":%u}\n",
+      "\"samples\":%u,%s},\"liftTimeMs\":%.3f,\"eventsSeen\":%u}\n",
       t_s, b.locked ? "true" : "false", dsp_beat_state_name(b.state),
       b.analysis ? "on" : "off", b.cuts, dsp_cut_reason_name(b.last_cut),
       static_cast<double>(b.stretch_s), b.rate_valid ? "true" : "false",
@@ -169,7 +216,7 @@ void print_beat(double t_s) {
       b.settled ? "true" : "false", b.vph_nearest, b.rate_s_day, a.rate_s_day,
       a.rate_valid ? "true" : "false", a.beat_error_ms,
       a.beat_error_valid ? "true" : "false", a.amplitude_deg,
-      a.amplitude_valid ? "true" : "false", a.samples, b.lift_time_ms,
+      a.amplitude_valid ? "true" : "false", a.samples, span, b.lift_time_ms,
       b.events_seen);
 }
 
@@ -305,6 +352,23 @@ void print_result(const char *file, const Metrics &m) {
   }
   std::printf(",\"windows_used\":%u,\"windows_total\":%u,",
               b.amplitude_windows_used, b.amplitude_windows_total);
+  /* Span fit (avgLong): beats behind the rate, uncertainty and spread. */
+  std::printf("\"beats_used\":%u,", a.beats_used);
+  if (a.rate_uncertainty_valid) {
+    print_num("rate_unc_s_day", static_cast<double>(a.rate_uncertainty_s_day),
+              "%.4f");
+  } else {
+    std::printf("\"rate_unc_s_day\":null");
+  }
+  std::printf(",");
+  if (a.rate_spread_valid) {
+    print_num("rate_p5_s_day", static_cast<double>(a.rate_p5_s_day), "%.3f");
+    std::printf(",");
+    print_num("rate_p95_s_day", static_cast<double>(a.rate_p95_s_day), "%.3f");
+  } else {
+    std::printf("\"rate_p5_s_day\":null,\"rate_p95_s_day\":null");
+  }
+  std::printf(",");
   print_num("jitter_us", static_cast<double>(b.jitter_us), "%.2f");
   std::printf(",\"lock_fraction\":%.4f,\"amp_valid_fraction\":%.4f,",
               m.blocks != 0u ? static_cast<double>(m.locked_blocks) / m.blocks
@@ -325,24 +389,32 @@ void print_result(const char *file, const Metrics &m) {
 
 int main(int argc, char **argv) {
   if (argc < 2) {
-    std::fprintf(stderr,
-                 "usage: %s file.wav [--loops N] [--lift DEG] [--avg S] "
-                 "[--every S] [--timing unlock|drop] [--settle S] "
-                 "[--ppm-at S,PPM] [--beats] [--metrics]\n",
-                 argv[0]);
+    std::fprintf(
+        stderr,
+        "usage: %s file.wav [--loops N] [--lift DEG] [--avg S] "
+        "[--every S] [--timing unlock|drop] [--timing-at S] [--settle S] "
+        "[--ppm-at S,PPM] [--beats] [--metrics]\n",
+        argv[0]);
     return 2;
   }
   uint32_t loops = 10;
   float lift = 0.f;
   float avg = 0.f;
   double every = 2.0;
-  float timing = 0.f; /* timingLandmark: 0 unlock, 1 drop */
+  std::optional<float> timing; /* Omitted: keep the firmware's default (1). */
+  double timing_at_s = -1.0;   /* --timing-at: when to enable drop timing */
   float settle = 0.f;
   double ppm_at_s = -1.0; /* --ppm-at: signal time of the clock step */
   float ppm_step = 0.f;
   bool analysis = true;    /* --mode: false = USB microphone mode */
   double mode_at_s = -1.0; /* --mode-at: signal time of the mode switch */
   bool mode_at_analysis = true;
+  std::optional<float> detect_source; /* Omitted: the firmware default. */
+  float knock_ratio = -1.f;           /* Omitted: the firmware default. */
+  bool df_set = false, df_enable = false;
+  float df_notch = 0.f, df_preset = 1.f;
+  double df_at_s = -1.0, df_off_at_s = -1.0;
+  float df_at_notch = 0.f, df_at_preset = 1.f;
   bool want_beats = false;
   bool want_metrics = false;
   for (int i = 2; i < argc; i++) {
@@ -384,6 +456,35 @@ int main(int argc, char **argv) {
       }
       continue;
     }
+    if (a == "--detect-source") {
+      const std::string src = argv[++i];
+      if (src != "raw" && src != "env") {
+        std::fprintf(stderr, "error: --detect-source needs raw or env\n");
+        return 2;
+      }
+      detect_source = src == "env" ? 1.f : 0.f;
+      continue;
+    }
+    if (a == "--detect-filter") {
+      char tail[8] = "";
+      const int got = std::sscanf(argv[++i], "%f,%f,%7s", &df_notch,
+                                  &df_preset, tail);
+      if (got < 2) {
+        std::fprintf(stderr, "error: --detect-filter needs NOTCH,PRESET[,off]\n");
+        return 2;
+      }
+      df_set = true;
+      df_enable = std::strcmp(tail, "off") != 0;
+      continue;
+    }
+    if (a == "--detect-filter-at") {
+      if (std::sscanf(argv[++i], "%lf,%f,%f", &df_at_s, &df_at_notch,
+                      &df_at_preset) != 3) {
+        std::fprintf(stderr, "error: --detect-filter-at needs S,NOTCH,PRESET\n");
+        return 2;
+      }
+      continue;
+    }
     if (a == "--ppm-at") {
       if (std::sscanf(argv[++i], "%lf,%f", &ppm_at_s, &ppm_step) != 2) {
         std::fprintf(stderr, "error: --ppm-at needs S,PPM\n");
@@ -392,8 +493,14 @@ int main(int argc, char **argv) {
       continue;
     }
     const double v = std::atof(argv[++i]);
-    if (a == "--settle") {
+    if (a == "--timing-at") {
+      timing_at_s = v;
+    } else if (a == "--settle") {
       settle = static_cast<float>(v);
+    } else if (a == "--knock-ratio") {
+      knock_ratio = static_cast<float>(v);
+    } else if (a == "--detect-filter-off-at") {
+      df_off_at_s = v;
     } else if (a == "--loops") {
       loops = static_cast<uint32_t>(v);
     } else if (a == "--lift") {
@@ -441,8 +548,27 @@ int main(int argc, char **argv) {
                  static_cast<double>(settle));
     return 1;
   }
-  if (!dsp_graph_set_param(DSP_BLOCK_BEAT_RATE, "timingLandmark", timing)) {
+  if (timing &&
+      !dsp_graph_set_param(DSP_BLOCK_BEAT_RATE, "timingLandmark", *timing)) {
     std::fprintf(stderr, "error: timingLandmark rejected\n");
+    return 1;
+  }
+  if (detect_source &&
+      !dsp_graph_set_param(DSP_BLOCK_EVENT_DETECT, "detectSource",
+                           *detect_source)) {
+    std::fprintf(stderr, "error: detectSource rejected\n");
+    return 1;
+  }
+  if (knock_ratio >= 0.f &&
+      !dsp_graph_set_param(DSP_BLOCK_BEAT_RATE, "knockRatio", knock_ratio)) {
+    std::fprintf(stderr, "error: knockRatio rejected\n");
+    return 1;
+  }
+  if (df_set &&
+      !(dsp_graph_set_param(DSP_BLOCK_DETECT_FILTER, "notchHz", df_notch) &&
+        dsp_graph_set_param(DSP_BLOCK_DETECT_FILTER, "preset", df_preset) &&
+        dsp_graph_set_block_enabled(DSP_BLOCK_DETECT_FILTER, df_enable))) {
+    std::fprintf(stderr, "error: detectFilter rejected\n");
     return 1;
   }
   dsp_graph_set_analysis(analysis);
@@ -475,6 +601,30 @@ int main(int argc, char **argv) {
     if (mode_at_s >= 0.0 && static_cast<double>(fed) >= mode_at_s * kRateHz) {
       mode_at_s = -1.0;
       dsp_graph_set_analysis(mode_at_analysis);
+    }
+    if (df_at_s >= 0.0 && static_cast<double>(fed) >= df_at_s * kRateHz) {
+      df_at_s = -1.0;
+      if (!(dsp_graph_set_param(DSP_BLOCK_DETECT_FILTER, "notchHz",
+                                df_at_notch) &&
+            dsp_graph_set_param(DSP_BLOCK_DETECT_FILTER, "preset",
+                                df_at_preset) &&
+            dsp_graph_set_block_enabled(DSP_BLOCK_DETECT_FILTER, true))) {
+        std::fprintf(stderr, "error: detectFilter rejected\n");
+        return 1;
+      }
+    }
+    if (df_off_at_s >= 0.0 &&
+        static_cast<double>(fed) >= df_off_at_s * kRateHz) {
+      df_off_at_s = -1.0;
+      (void)dsp_graph_set_block_enabled(DSP_BLOCK_DETECT_FILTER, false);
+    }
+    if (timing_at_s >= 0.0 &&
+        static_cast<double>(fed) >= timing_at_s * kRateHz) {
+      timing_at_s = -1.0;
+      if (!dsp_graph_set_param(DSP_BLOCK_BEAT_RATE, "timingLandmark", 1.f)) {
+        std::fprintf(stderr, "error: timingLandmark rejected\n");
+        return 1;
+      }
     }
     host_clock::set_samples(fed + kBlock, kRateHz);
 #ifdef TG_HOST_PROFILE_TICK_SHAPE
@@ -523,14 +673,16 @@ int main(int argc, char **argv) {
   dsp_beat_rate_t b;
   dsp_graph_get_beat(&b);
   const auto &a = b.avg_long;
+  char span[256];
+  format_span_fields(a, span, sizeof(span));
   std::printf(
       "{\"summary\":true,\"seconds\":%.2f,\"locked\":%s,\"state\":\"%s\","
-      "\"analysis\":\"%s\",\"dropTimedBeats\":%u,"
+      "\"analysis\":\"%s\",\"dropTimedBeats\":%u,\"knocksRejected\":%u,"
       "\"cuts\":%u,\"lastCut\":\"%s\",\"handovers\":%u,\"noWatchBlocks\":%u,"
       "\"firstNoWatchS\":%.2f,\"vphNearest\":%u,"
       "\"lockedFraction\":%.3f,\"avgLong\":{\"rateSDay\":%.3f,\"rateValid\":%s,"
       "\"beatErrorMs\":%.3f,\"beatErrorValid\":%s,\"amplitudeDeg\":%.1f,"
-      "\"amplitudeValid\":%s,\"samples\":%u},\"jitterUs\":%.1f,"
+      "\"amplitudeValid\":%s,\"samples\":%u,%s},\"jitterUs\":%.1f,"
       "\"beatsRecorded\":%u,\"beatsAmplitudeValid\":%u,"
       "\"amplitudeTickDeg\":%.1f,\"amplitudeTockDeg\":%.1f,"
       "\"amplitudeTickValid\":%s,\"amplitudeTockValid\":%s,"
@@ -538,13 +690,14 @@ int main(int argc, char **argv) {
       "\"beatErrorSignedMs\":%.3f,\"beatErrorSource\":\"%s\"}\n",
       static_cast<double>(fed) / kRateHz, b.locked ? "true" : "false",
       dsp_beat_state_name(b.state), b.analysis ? "on" : "off",
-      b.drop_timed_beats, b.cuts, dsp_cut_reason_name(b.last_cut), b.handovers,
+      b.drop_timed_beats, b.knocks_rejected, b.cuts,
+      dsp_cut_reason_name(b.last_cut), b.handovers,
       m.no_watch_blocks, m.first_no_watch_s, b.vph_nearest,
       m.blocks != 0u ? static_cast<double>(m.locked_blocks) / m.blocks : 0.0,
       a.rate_s_day, a.rate_valid ? "true" : "false", a.beat_error_ms,
       a.beat_error_valid ? "true" : "false", a.amplitude_deg,
-      a.amplitude_valid ? "true" : "false", a.samples, b.jitter_us, m.beats,
-      m.beats_amp, static_cast<double>(b.amplitude_tick_deg),
+      a.amplitude_valid ? "true" : "false", a.samples, span, b.jitter_us,
+      m.beats, m.beats_amp, static_cast<double>(b.amplitude_tick_deg),
       static_cast<double>(b.amplitude_tock_deg),
       b.amplitude_tick_valid ? "true" : "false",
       b.amplitude_tock_valid ? "true" : "false", b.amplitude_windows_used,

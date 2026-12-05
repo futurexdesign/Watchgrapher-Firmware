@@ -145,6 +145,61 @@ constexpr float kBeLabelMinMs = 0.1f;
 constexpr float kAmpMinDeg = 50.f;
 constexpr float kAmpMaxDeg = 400.f;
 
+/** Length of one block of the span fit (s); see {@link beat_span_t}. */
+constexpr double kSpanBlockS = 1.0;
+/**
+ * Fewest complete blocks the span fit uses, whatever {@code avgS} says: a
+ * rate fitted through under 5 s of beats is not a reading (see
+ * {@link kProvisionalStretchS}).
+ */
+constexpr uint32_t kSpanMinBlocks = 5u;
+/**
+ * A beat joins the span fit only if, before it joins the 6 s sliding fit, it
+ * lies within this many standard deviations of that fit's inliers (the sigma
+ * gate {@link beat_fit_solve} applies to its own points) and at least
+ * {@link kSpanGateMinSamples} of the line. The test is leave-one-out: an
+ * outlier that joined the fit first would inflate its own scatter, and with
+ * a handful of points it can never exceed 3.5 sigma (at most
+ * (n - 1) / sqrt(n)).
+ */
+constexpr double kSpanGateSigma = 3.5;
+/** Smallest gate half-width of the span's outlier test (samples). */
+constexpr double kSpanGateMinSamples = 1.0;
+/**
+ * Before the sliding fit has a line (fewer than {@link BEAT_FIT_MIN_POINTS}
+ * points) a beat must sit within this fraction of a half-period of the grid
+ * step from the previous accepted beat. Three percent is well beyond the
+ * scatter of a real beat (the no-watch rule fires at 2 % RMS) and catches
+ * the stray detections the 30 % grid test of {@link beat_fit_push} lets by.
+ */
+constexpr double kSpanGateEarlyFrac = 0.03;
+/** A 10 s rate window needs this fraction of the beats expected in it. */
+constexpr double kSpanWindowMinAccepted = 0.5;
+
+/** Accepted beats whose envelope energies the knock gate's median uses. */
+constexpr uint32_t kKnockHist = 16u;
+/** The gate stays off until this many beats have been accepted. */
+constexpr uint32_t kKnockMinBeats = 8u;
+/**
+ * Default {@code knockRatio}: a beat above this multiple of the median energy
+ * is a knock. Opentimegrapher silences "more than twice a typical tick"; 2.3
+ * here, because the loudest genuine ticks of the recorded clips reach 2.15x
+ * (NH35, 8215) while the generated knocks start at 2.48x and real ones are
+ * 3-5x. The gate loses a beat, never a reading, so it errs on the high side.
+ */
+constexpr float kKnockRatioDefault = 2.3f;
+/** Accepted {@code knockRatio} range; 0 switches the gate off. */
+constexpr float kKnockRatioMin = 1.2f;
+constexpr float kKnockRatioMax = 20.f;
+/**
+ * Consecutive refusals after which the gate lets the next event through and
+ * forgets its history. Louder ticks (the pickup moved) would otherwise be
+ * refused for ever, because only accepted beats feed the median. Handling
+ * noise of more than this many events in a row is accepted too, but it is
+ * off-grid and the fit rejects it.
+ */
+constexpr uint32_t kKnockMaxStreak = 3u;
+
 /** Result of one closed shape window. */
 struct WindowResult {
   uint32_t t_ms;   /**< Time the window closed (ms, corrected clock). */
@@ -176,6 +231,22 @@ struct WindowReading {
   float be_signed_ms = 0.f;
 };
 
+/** Readings of the span fit, refreshed with every beat that joins it. */
+struct SpanReading {
+  bool rate_valid = false;
+  float rate_s_day = 0.f;
+  bool be_valid = false;
+  float be_ms = 0.f;
+  uint32_t beats = 0;
+  /** Beats the span could hold at the nominal rate ({@link span_expected_beats}). */
+  uint32_t beats_expected = 0;
+  bool unc_valid = false;
+  float unc_s_day = 0.f;
+  bool spread_valid = false;
+  float p5_s_day = 0.f;
+  float p95_s_day = 0.f;
+};
+
 /** Accepted range for the beat_rate fit window. */
 constexpr float kRateWindowMinS = 2.f;
 constexpr float kRateWindowMaxS = 30.f;
@@ -195,6 +266,15 @@ struct TimingAvgSample {
   uint8_t flags;
 };
 
+/** {@code knockRatio}: refuse events above this multiple of the median; 0 = off. */
+float g_knock_ratio = kKnockRatioDefault;
+/** Envelope energies of the last accepted beats, a ring of {@link kKnockHist}. */
+float g_knock_energy[kKnockHist];
+uint32_t g_knock_n = 0;
+uint32_t g_knock_head = 0;
+/** Events refused in a row ({@link kKnockMaxStreak}). */
+uint32_t g_knock_streak = 0;
+
 float g_lift_angle_deg = 51.0f; /* Witschi default lift angle λ */
 uint32_t g_vph_manual = 0u;     /* 0 = auto nearest common A/h */
 /** Rate / beat-error fit window (seconds of ticks). */
@@ -203,11 +283,12 @@ float g_rate_window_s = 6.0f;
 float g_avg_s = kAvgDefaultS;
 /** False while the capture rate is unverified (PCM1808 before measurement). */
 bool g_timebase_ok = true;
+constexpr bool kTimingDropDefault = true;
 /**
  * {@code timingLandmark}: {@code true} times beats at the drop (stage B,
- * {@link tick_shape_measure}), {@code false} at the unlock.
+ * {@link tick_shape_measure}) after handover, {@code false} at the unlock.
  */
-bool g_timing_drop = false;
+bool g_timing_drop = kTimingDropDefault;
 /**
  * True once the fit has been restarted on drop times: from then on every
  * timestamp pushed to it is a drop time (measured, or the unlock plus the
@@ -277,6 +358,28 @@ uint32_t g_last_event_ms = 0;
 
 uint32_t g_intervals[kBeatHist];
 beat_fit_t g_fit;
+/**
+ * Sufficient statistics of the open stretch's accepted beats in 1 s blocks
+ * (about 3.9 KB). The long average rate comes from one solve of them.
+ */
+beat_span_t g_span;
+/**
+ * Newest block that held a beat when the fit handed over from unlock to drop
+ * times, or -1 when no handover is pending. Those beats carry unlock times
+ * (shifted by a mean lift) and are dropped from the span once the drop-timed
+ * beats alone cover {@link kProvisionalStretchS}; see {@link span_add_beat}.
+ */
+int32_t g_span_pre_last = -1;
+/** Latest span readings; merged into {@code avg_long} by the getter. */
+SpanReading g_span_reading;
+/**
+ * Window uncertainty and spread are recomputed when the newest block, the
+ * span length or the nominal rate changes; this is their key, or -1 for
+ * none (set whenever the sums change under the key: reset, handover).
+ */
+int64_t g_span_win_key = -1;
+/** Window statistics for {@link g_span_win_key}, in s/d. */
+beat_span_stats_t g_span_win_stats = {};
 uint32_t g_interval_n = 0;
 uint64_t g_last_event_unlock = 0;
 bool g_have_last_event = false;
@@ -342,6 +445,60 @@ float median_f32(float *tmp, uint32_t n) {
 float median_mean_f32(float *tmp, uint32_t n) {
   const float upper = median_f32(tmp, n);
   return (n != 0u && n % 2u == 0u) ? 0.5f * (tmp[n / 2u - 1u] + upper) : upper;
+}
+
+/** Forgets the accepted beats' energies; the gate is off until they return. */
+void knock_reset() {
+  g_knock_n = 0;
+  g_knock_head = 0;
+  g_knock_streak = 0;
+}
+
+/**
+ * The knock gate (item 6 of the timing plan; opentimegrapher M6 silences
+ * "knocks > 2x tick energy"). A closed event whose envelope energy exceeds
+ * {@code knockRatio} times the median energy of the last
+ * {@link kKnockHist} accepted beats is a knock: a bench knock or handling
+ * thump, not a tick. The energy is the squared envelope summed over the event
+ * (a 1.5 kHz high-pass first, so mains hum and rumble are not in it). The gate
+ * needs {@link kKnockMinBeats} accepted beats first, and only accepted beats
+ * feed the median, so stray detections and knocks never move it. After
+ * {@link kKnockMaxStreak} refusals in a row it opens and forgets its history.
+ *
+ * @param energy {@code dsp_event_t::env_energy} of the event.
+ * @return {@code true} to refuse the event.
+ */
+bool knock_refuse(float energy) {
+  if (g_knock_ratio <= 0.f || g_knock_n < kKnockMinBeats || !(energy > 0.f)) {
+    return false;
+  }
+  float tmp[kKnockHist];
+  memcpy(tmp, g_knock_energy, g_knock_n * sizeof(float));
+  const float median = median_f32(tmp, g_knock_n);
+  if (energy <= g_knock_ratio * median) {
+    g_knock_streak = 0;
+    return false;
+  }
+  if (++g_knock_streak > kKnockMaxStreak) {
+    knock_reset();
+    return false;
+  }
+  return true;
+}
+
+/** Adds the energy of an accepted beat to the knock gate's median. */
+void knock_note_accepted(float energy) {
+  if (!(energy > 0.f)) {
+    return;
+  }
+  const uint32_t slot = (g_knock_head + g_knock_n) % kKnockHist;
+  if (g_knock_n == kKnockHist) {
+    g_knock_head = (g_knock_head + 1u) % kKnockHist;
+  } else {
+    g_knock_n++;
+  }
+  g_knock_energy[slot] = energy;
+  g_knock_streak = 0;
 }
 
 /**
@@ -505,6 +662,10 @@ void restart_stretch() {
   g_reading = WindowReading{};
   g_reading_dirty = false;
   tick_shape_window_clear();
+  beat_span_reset(&g_span);
+  g_span_pre_last = -1;
+  g_span_reading = SpanReading{};
+  g_span_win_key = -1;
   g_stretch_open = false;
   g_settled_seen = false;
   g_watch_n = 0;
@@ -620,6 +781,7 @@ void restart_landmark_state() {
   g_lift_est_valid[1] = false;
   beat_fit_reset(&g_fit);
   tick_shape_forget_templates();
+  knock_reset(); /* another watch or clock: its ticks have another energy */
 }
 
 /**
@@ -858,6 +1020,11 @@ double beat_timestamp(const dsp_event_t &ev, double t_unlock,
       /* Offsets by grid-absolute parity: side = parity ^ g_side_xor. */
       beat_fit_shift_points(&g_fit, g_lift_est[g_side_xor & 1u],
                             g_lift_est[(g_side_xor ^ 1u) & 1u]);
+      /* The span's sums hold the same beats on the unlock time base. */
+      beat_span_shift_sides(&g_span, g_lift_est[g_side_xor & 1u],
+                            g_lift_est[(g_side_xor ^ 1u) & 1u]);
+      g_span_pre_last = g_span.started ? g_span.last : -1;
+      g_span_win_key = -1;
       g_drop_active = true;
       g_beat.handovers++;
     }
@@ -868,6 +1035,186 @@ double beat_timestamp(const dsp_event_t &ev, double t_unlock,
     return t_unlock + g_lift_est[ts.side];
   }
   return t_unlock;
+}
+
+/**
+ * Complete 1 s blocks of the span for the current {@code avgS}: its ceiling,
+ * at least {@link kSpanMinBlocks} and at most {@link kBeatSpanMaxBlocks}. The
+ * block still filling comes on top, so the span holds between that many
+ * seconds and one more of beats.
+ */
+uint32_t span_blocks() {
+  const auto n = static_cast<uint32_t>(ceilf(g_avg_s - 1e-3f));
+  return n < kSpanMinBlocks       ? kSpanMinBlocks
+         : n > kBeatSpanMaxBlocks ? kBeatSpanMaxBlocks
+                                  : n;
+}
+
+/**
+ * Outlier test for the span fit, run before the beat joins the sliding fit
+ * ({@link kSpanGateSigma}, {@link kSpanGateEarlyFrac}). A beat that starts a
+ * new grid passes: there is nothing to test it against.
+ *
+ * @param t_fit Time about to be pushed to the fit (source samples).
+ * @param nominal_half Nominal half-period (source samples).
+ * @return {@code true} if the beat may join the span.
+ */
+bool span_vet_beat(double t_fit, double nominal_half) {
+  if (g_fit.n == 0u || g_fit.nominal != nominal_half) {
+    return true;
+  }
+  beat_fit_result_t line{};
+  if (beat_fit_solve(&g_fit, &line)) {
+    return fabs(beat_fit_residual(&g_fit, line, t_fit)) <=
+           fmax(kSpanGateSigma * static_cast<double>(line.resid_rms),
+                kSpanGateMinSamples);
+  }
+  const double steps = (t_fit - g_fit.last_t) / g_fit.nominal;
+  return fabs(steps - floor(steps + 0.5)) <= kSpanGateEarlyFrac;
+}
+
+/**
+ * Adds an accepted, vetted beat ({@link span_vet_beat}) to the span fit,
+ * unless the stretch is still inside the settling time.
+ *
+ * After the handover to drop times the earlier beats stay in the span, on
+ * the shifted time base, so that the reading continues. Once the beats timed
+ * at the drop cover {@link kProvisionalStretchS} by themselves the earlier
+ * blocks are discarded: on real recordings the unlock timestamps scatter
+ * several times more than the drop's, and one such beat set in a 10 s span
+ * would dominate the rate (the rolling means dropped their provisional
+ * samples at the same point, {@link clear_provisional_samples}).
+ *
+ * @param pt Where the push landed on the grid (valid for accepted beats).
+ * @param t_fit Time pushed to the fit (source samples).
+ * @param stretch_samples Span of the open stretch (source samples).
+ * @param fs_true Corrected sample rate (Hz).
+ * @return {@code true} if the beat joined a block.
+ */
+bool span_add_beat(const beat_fit_point_t &pt, double t_fit,
+                   double stretch_samples, double fs_true) {
+  if (!pt.valid ||
+      stretch_samples < static_cast<double>(g_settle_s) * fs_true) {
+    return false;
+  }
+  const double block = floor((t_fit - g_stretch_t0) / (kSpanBlockS * fs_true));
+  beat_span_add(&g_span, block > 0.0 ? static_cast<int32_t>(block) : 0, pt.k,
+                t_fit);
+  if (g_span_pre_last >= 0) {
+    const double rest_from =
+        g_stretch_t0 +
+        static_cast<double>(g_span_pre_last + 1) * kSpanBlockS * fs_true;
+    if (t_fit - rest_from >= kProvisionalStretchS * fs_true) {
+      beat_span_discard_through(&g_span, g_span_pre_last);
+      g_span_pre_last = -1;
+      g_span_win_key = -1;
+    }
+  }
+  return true;
+}
+
+/**
+ * Beats the span solve could hold at the nominal rate. The span runs from the
+ * start of its oldest block (the stretch start for block 0, otherwise a 1 s
+ * boundary on the stretch clock; never older than the first block that held a
+ * beat, so {@code settleS} is respected) to the newest accepted beat. A grid of
+ * half-period {@code nominal_half_s} places at most {@code floor(span /
+ * nominal_half_s) + 1} beats in that closed interval. The span is rounded to
+ * whole half-periods first ({@code round(span / nominal_half_s) + 1}): the
+ * watch's own rate error (tens of s/d shorten or stretch the true grid by a
+ * fraction of a beat per minute) must not let {@code beats} pass the figure,
+ * so it bounds {@code beats} from above on a clean recording, by at most one
+ * beat of slack.
+ *
+ * @param blocks Complete blocks of the span ({@link span_blocks}).
+ * @param nominal_half_s Nominal half-period (s).
+ * @param fs_true Corrected sample rate (Hz).
+ * @param t_last Time of the newest accepted beat (source samples).
+ * @return Beats expected; 0 for an empty span.
+ */
+uint32_t span_expected_beats(uint32_t blocks, double nominal_half_s,
+                             double fs_true, double t_last) {
+  if (!g_span.started || nominal_half_s <= 0.0) {
+    return 0u;
+  }
+  int32_t lo = g_span.last - static_cast<int32_t>(blocks);
+  if (lo < g_span.first) {
+    lo = g_span.first;
+  }
+  const double start =
+      g_stretch_t0 + static_cast<double>(lo) * kSpanBlockS * fs_true;
+  const double span_s = (t_last - start) / fs_true;
+  if (span_s < 0.0) {
+    return 1u;
+  }
+  return static_cast<uint32_t>(floor(span_s / nominal_half_s + 0.5)) + 1u;
+}
+
+/**
+ * Refreshes {@link g_span_reading} from the block sums: one exact solve over
+ * the span (rate, drop or unlock beat error from {@code c}, beats used), and
+ * the uncertainty and spread from the 10 s windows inside it. The rate is
+ * valid under the sliding fit's own rule: the stretch spans
+ * {@link kProvisionalStretchS} and the span holds at least
+ * {@link BEAT_FIT_MIN_POINTS} beats (with {@code settleS} the span starts
+ * later than the stretch, so it can hold fewer seconds of beats than that).
+ * The windows are solved only when a new block opens, the span length
+ * changes or the sums were shifted (a change of nominal rate cuts, which
+ * empties the sums).
+ *
+ * @param fs_true Corrected sample rate (Hz).
+ * @param vph Nominal A/h of the locked rate.
+ * @param t_last Time of the newest accepted beat (source samples).
+ */
+void update_span_reading(double fs_true, uint32_t vph, double t_last) {
+  g_span_reading = SpanReading{};
+  const uint32_t blocks = span_blocks();
+  beat_sums_t sum;
+  beat_sums_result_t fit;
+  if (vph == 0u || !beat_span_sum(&g_span, blocks, &sum) ||
+      sum.n < BEAT_FIT_MIN_POINTS || !beat_sums_solve(sum, &fit)) {
+    return;
+  }
+  if (t_last - g_stretch_t0 < kProvisionalStretchS * fs_true) {
+    return;
+  }
+  const double nominal_half_s = 3600.0 / static_cast<double>(vph);
+  SpanReading &r = g_span_reading;
+  r.rate_valid = true;
+  r.rate_s_day = static_cast<float>(
+      beat_rate_s_day(nominal_half_s, fit.half_period / fs_true));
+  r.beats = fit.points;
+  r.beats_expected =
+      span_expected_beats(blocks, nominal_half_s, fs_true, t_last);
+  if (fit.alt_valid) {
+    r.be_valid = true;
+    r.be_ms = static_cast<float>(2.0 * fabs(fit.alt_offset) / fs_true * 1000.0);
+  }
+
+  const int64_t key =
+      (static_cast<int64_t>(g_span.last) << 8) | static_cast<int64_t>(blocks);
+  if (key != g_span_win_key) {
+    g_span_win_key = key;
+    const auto min_beats = static_cast<uint32_t>(
+        kSpanWindowMinAccepted * static_cast<double>(kBeatSpanWindowBlocks) *
+        static_cast<double>(vph) / 3600.0);
+    beat_span_window_t win[kBeatSpanMaxWindows];
+    double rate[kBeatSpanMaxWindows];
+    bool independent[kBeatSpanMaxWindows];
+    const uint32_t n =
+        beat_span_windows(&g_span, blocks, min_beats, win, kBeatSpanMaxWindows);
+    for (uint32_t i = 0; i < n; i++) {
+      rate[i] = beat_rate_s_day(nominal_half_s, win[i].half_period / fs_true);
+      independent[i] = win[i].independent;
+    }
+    beat_span_rate_stats(rate, independent, n, &g_span_win_stats);
+  }
+  const beat_span_stats_t &w = g_span_win_stats;
+  r.unc_valid = w.uncertainty_valid;
+  r.unc_s_day = static_cast<float>(w.uncertainty);
+  r.spread_valid = w.spread_valid;
+  r.p5_s_day = static_cast<float>(w.p5);
+  r.p95_s_day = static_cast<float>(w.p95);
 }
 
 /**
@@ -921,13 +1268,14 @@ void beat_analysis_init() {
   g_rate_window_s = 6.0f;
   g_avg_s = kAvgDefaultS;
   g_timebase_ok = true;
-  g_timing_drop = false;
+  g_timing_drop = kTimingDropDefault;
   g_settle_s = 0.0f;
-  tick_shape_set_enabled(false);
+  g_knock_ratio = kKnockRatioDefault;
   beat_analysis_reset();
 }
 
 void beat_analysis_reset() {
+  tick_shape_set_enabled(g_analysis && g_timing_drop);
   g_interval_n = 0;
   beat_fit_reset(&g_fit);
   g_amp_n = 0;
@@ -944,6 +1292,7 @@ void beat_analysis_reset() {
   g_drop_active = false;
   g_tick_side = -1;
   g_event_in_block = false;
+  knock_reset();
   g_side_xor = 0;
   g_lift_est_valid[0] = false;
   g_lift_est_valid[1] = false;
@@ -958,7 +1307,6 @@ void beat_analysis_set_enabled(bool on) {
   }
   g_analysis = on;
   beat_analysis_reset();
-  tick_shape_set_enabled(on && g_timing_drop);
 }
 
 bool beat_analysis_enabled() { return g_analysis; }
@@ -981,8 +1329,107 @@ void beat_analysis_set_timebase(bool ok) {
   restart_landmark_state();
 }
 
+/**
+ * Closes the readings of one event: derives the beat-error angle, refreshes
+ * the instantaneous window and the rolling means, and (with
+ * {@code push_sample}) adds the event's readings to the rolling means.
+ *
+ * @param push_sample Add this event's rate, beat error and amplitude.
+ */
+void finalize_windows(bool push_sample) {
+  /* Angle from this tick's BE and amplitude at the locked nominal A/h. */
+  g_beat.beat_error_angle_valid = g_beat.beat_error_valid &&
+                                  g_beat.amplitude_valid &&
+                                  g_beat.vph_nearest != 0u;
+  g_beat.beat_error_angle_deg =
+      g_beat.beat_error_angle_valid
+          ? beat_error_angle_deg(g_beat.amplitude_deg, g_beat.vph_nearest,
+                                 g_beat.beat_error_ms)
+          : 0.f;
+  sync_instant_window();
+  const auto now = millis();
+  if (push_sample) {
+    uint8_t flags = 0;
+    if (g_beat.rate_valid) {
+      flags |= kTimingFlagRate;
+    }
+    if (g_beat.beat_error_valid) {
+      flags |= kTimingFlagBe;
+    }
+    if (g_beat.amplitude_valid) {
+      flags |= kTimingFlagAmp;
+    }
+    push_timing_avg_sample(now, g_beat.rate_s_day, g_beat.beat_error_ms,
+                           g_beat.amplitude_deg, flags);
+  }
+  compute_timing_avg_window(now, kTimingAvg1sMs, g_history_vph,
+                            &g_beat.avg_1s);
+  compute_timing_avg_window(now,
+                            static_cast<uint32_t>(lroundf(g_avg_s * 1000.f)),
+                            g_history_vph, &g_beat.avg_long);
+}
+
+/**
+ * Not a watch: drops the lock and the stretch; the lock may return once fresh
+ * intervals fit.
+ */
+void enter_no_watch() {
+  g_no_watch = true;
+  cut_stretch(DSP_CUT_NO_WATCH);
+  beat_fit_reset(&g_fit);
+  g_interval_n = 0;
+  g_beat.locked = false;
+  g_beat.vph_nearest = 0u;
+  g_beat.rate_valid = false;
+  g_beat.beat_error_valid = false;
+  g_beat.amplitude_valid = false;
+  g_beat.settled = false;
+  g_beat.rate_s_day = 0.f;
+  g_beat.beat_error_ms = 0.f;
+  g_beat.amplitude_deg = 0.f;
+  g_beat.lift_time_ms = 0.f;
+}
+
+/**
+ * A refused knock is not a beat but it is still evidence for the no-watch rule:
+ * handling noise is loud and the gate refuses most of it, and the rule would
+ * otherwise wait for the stretch to run dry. The event joins the no-watch
+ * window as a miss that no fit could place, and nothing else is touched (no
+ * interval, fit, span, window or reading).
+ */
+void note_refused_event(const dsp_event_t &ev, uint32_t source_hz) {
+  if (!g_beat.locked || !g_stretch_open || g_beat.vph_nearest == 0u) {
+    return;
+  }
+  const double fs_true =
+      static_cast<double>(source_hz) * (1.0 + 1e-6 * static_cast<double>(timebase_ppm()));
+  const double t = static_cast<double>(ev.unlock_sample) +
+                   static_cast<double>(ev.unlock_frac);
+  const auto t_ms = static_cast<uint32_t>(static_cast<uint64_t>(t / fs_true * 1000.0));
+  watch_push(t_ms, static_cast<double>(BEAT_FIT_MAX_GRID_ERR), false);
+  const double stretch_samples = g_last_accept_t - g_stretch_t0;
+  if (stretch_samples >= kNoWatchMinSpanS * fs_true &&
+      no_watch(t_ms, stretch_samples / fs_true, g_beat.vph_nearest)) {
+    enter_no_watch();
+    finalize_windows(false);
+  }
+}
+
 void beat_analysis_on_event(const dsp_event_t &ev, uint32_t source_hz,
                             bool beat_rate_enabled) {
+  /*
+   * Knock gate, before anything is learnt from the event: a refused knock
+   * joins no interval history, fit, span, window, template or lift estimate,
+   * and does not move the last unlock either (the next interval then spans
+   * the beat the knock may have hidden, which the fit takes as a missed beat).
+   * With the engine off (USB microphone mode) no beats are accepted, so the
+   * gate has no median and stays open.
+   */
+  if (g_analysis && knock_refuse(ev.env_energy)) {
+    g_beat.knocks_rejected++;
+    note_refused_event(ev, source_hz);
+    return;
+  }
   /* Prefer unlock landmark; fall back to peak only if unlock was never set. */
   const uint64_t unlock =
       (ev.unlock_sample != 0u || ev.drop_sample != 0u || ev.lift_samples != 0u)
@@ -1040,38 +1487,6 @@ void beat_analysis_on_event(const dsp_event_t &ev, uint32_t source_hz,
   g_beat.beat_error_signed_ms = 0.f;
   g_beat.beat_error_source = DSP_BE_SOURCE_UNLOCK;
 
-  auto finalize_windows = [&](bool push_sample) {
-    /* Angle from this tick's BE and amplitude at the locked nominal A/h. */
-    g_beat.beat_error_angle_valid = g_beat.beat_error_valid &&
-                                    g_beat.amplitude_valid &&
-                                    g_beat.vph_nearest != 0u;
-    g_beat.beat_error_angle_deg =
-        g_beat.beat_error_angle_valid
-            ? beat_error_angle_deg(g_beat.amplitude_deg, g_beat.vph_nearest,
-                                   g_beat.beat_error_ms)
-            : 0.f;
-    sync_instant_window();
-    const auto now = millis();
-    if (push_sample) {
-      uint8_t flags = 0;
-      if (g_beat.rate_valid) {
-        flags |= kTimingFlagRate;
-      }
-      if (g_beat.beat_error_valid) {
-        flags |= kTimingFlagBe;
-      }
-      if (g_beat.amplitude_valid) {
-        flags |= kTimingFlagAmp;
-      }
-      push_timing_avg_sample(now, g_beat.rate_s_day, g_beat.beat_error_ms,
-                             g_beat.amplitude_deg, flags);
-    }
-    compute_timing_avg_window(now, kTimingAvg1sMs, g_history_vph,
-                              &g_beat.avg_1s);
-    compute_timing_avg_window(now,
-                              static_cast<uint32_t>(lroundf(g_avg_s * 1000.f)),
-                              g_history_vph, &g_beat.avg_long);
-  };
 
   if (g_interval_n < 4u || !beat_rate_enabled || !g_timebase_ok) {
     if (!g_timebase_ok) {
@@ -1126,11 +1541,15 @@ void beat_analysis_on_event(const dsp_event_t &ev, uint32_t source_hz,
     }
   }
   const double t_fit = beat_timestamp(ev, t_unlock, nominal_half);
+  const bool span_ok = span_vet_beat(t_fit, nominal_half);
   beat_fit_point_t pt{};
   const beat_fit_push_result_t push_res =
       beat_fit_push(&g_fit, t_fit, nominal_half,
                     static_cast<double>(g_rate_window_s) * fs, &pt);
   const bool beat_accepted = push_res != BEAT_FIT_REJECTED;
+  if (beat_accepted) {
+    knock_note_accepted(ev.env_energy);
+  }
   if (push_res == BEAT_FIT_STARTED) {
     g_grid_id++;
     if (g_stretch_open) {
@@ -1203,6 +1622,12 @@ void beat_analysis_on_event(const dsp_event_t &ev, uint32_t source_hz,
       static_cast<uint32_t>(static_cast<uint64_t>(t_fit / fs_true * 1000.0));
   watch_push(t_fit_ms, miss_frac, beat_accepted);
   g_last_event_ms = t_fit_ms;
+
+  /* Long average: the beat joins its 1 s block, then one solve of the span. */
+  if (beat_accepted && (span_ok || push_res == BEAT_FIT_STARTED) &&
+      span_add_beat(pt, t_fit, stretch_samples, fs_true)) {
+    update_span_reading(fs_true, g_beat.vph_nearest, t_fit);
+  }
 
   /*
    * Shape windows (drop mode): 2 s of beats from the stretch start, laid end
@@ -1306,21 +1731,7 @@ void beat_analysis_on_event(const dsp_event_t &ev, uint32_t source_hz,
 
   if (stretch_samples >= kNoWatchMinSpanS * fs_true &&
       no_watch(t_fit_ms, stretch_samples / fs_true, g_beat.vph_nearest)) {
-    /* Not a watch: drop the lock; it may return once fresh intervals fit. */
-    g_no_watch = true;
-    cut_stretch(DSP_CUT_NO_WATCH);
-    beat_fit_reset(&g_fit);
-    g_interval_n = 0;
-    g_beat.locked = false;
-    g_beat.vph_nearest = 0u;
-    g_beat.rate_valid = false;
-    g_beat.beat_error_valid = false;
-    g_beat.amplitude_valid = false;
-    g_beat.settled = false;
-    g_beat.rate_s_day = 0.f;
-    g_beat.beat_error_ms = 0.f;
-    g_beat.amplitude_deg = 0.f;
-    g_beat.lift_time_ms = 0.f;
+    enter_no_watch();
     finalize_windows(false);
     return;
   }
@@ -1428,17 +1839,38 @@ void beat_analysis_get(dsp_beat_rate_t *out) {
   out->amplitude_tock_valid = g_reading.tock_valid;
   out->amplitude_windows_used = g_reading.used;
   out->amplitude_windows_total = g_reading.total;
-  bool windowed = false;
+  /*
+   * Long average rate and beat error come from the span fit (one solve over
+   * the blocks of the span), not from the rolling means: the rolling means
+   * keep amplitude and the 1 s view. Beat error is the drop or the unlock
+   * figure according to the timing source, as the fit's own; in drop mode
+   * the window figure below replaces it when it is available.
+   */
+  const SpanReading &sp = g_span_reading;
+  out->avg_long.rate_valid = sp.rate_valid;
+  out->avg_long.rate_s_day = sp.rate_valid ? sp.rate_s_day : 0.f;
+  out->avg_long.beat_error_valid = sp.be_valid;
+  out->avg_long.beat_error_ms = sp.be_valid ? sp.be_ms : 0.f;
+  out->avg_long.beats_used = sp.rate_valid ? sp.beats : 0u;
+  out->avg_long.beats_expected = sp.rate_valid ? sp.beats_expected : 0u;
+  out->avg_long.windows_used = g_reading.used;
+  out->avg_long.windows_total = g_reading.total;
+  out->avg_long.rate_uncertainty_valid = sp.rate_valid && sp.unc_valid;
+  out->avg_long.rate_uncertainty_s_day =
+      out->avg_long.rate_uncertainty_valid ? sp.unc_s_day : 0.f;
+  out->avg_long.rate_spread_valid = sp.rate_valid && sp.spread_valid;
+  out->avg_long.rate_p5_s_day =
+      out->avg_long.rate_spread_valid ? sp.p5_s_day : 0.f;
+  out->avg_long.rate_p95_s_day =
+      out->avg_long.rate_spread_valid ? sp.p95_s_day : 0.f;
   if (g_reading.amp_valid) {
     out->avg_long.amplitude_deg = g_reading.amp_deg;
     out->avg_long.amplitude_valid = true;
-    windowed = true;
   }
   if (out->timing_drop && out->beat_error_valid &&
       out->beat_error_source == DSP_BE_SOURCE_UNLOCK) {
     out->avg_long.beat_error_ms = out->beat_error_ms;
     out->avg_long.beat_error_valid = true;
-    windowed = true;
   }
   if (out->timing_drop && out->beat_error_valid &&
       out->beat_error_source == DSP_BE_SOURCE_DROP &&
@@ -1448,16 +1880,15 @@ void beat_analysis_get(dsp_beat_rate_t *out) {
     out->beat_error_signed_ms =
         copysignf(out->avg_long.beat_error_ms, out->beat_error_signed_ms);
   }
-  if (windowed) {
-    out->avg_long.beat_error_angle_valid = out->avg_long.beat_error_valid &&
-                                           out->avg_long.amplitude_valid &&
-                                           g_history_vph != 0u;
-    out->avg_long.beat_error_angle_deg =
-        out->avg_long.beat_error_angle_valid
-            ? beat_error_angle_deg(out->avg_long.amplitude_deg, g_history_vph,
-                                   out->avg_long.beat_error_ms)
-            : 0.f;
-  }
+  /* Angle of the averaged view: its own amplitude and beat error. */
+  out->avg_long.beat_error_angle_valid = out->avg_long.beat_error_valid &&
+                                         out->avg_long.amplitude_valid &&
+                                         g_history_vph != 0u;
+  out->avg_long.beat_error_angle_deg =
+      out->avg_long.beat_error_angle_valid
+          ? beat_error_angle_deg(out->avg_long.amplitude_deg, g_history_vph,
+                                 out->avg_long.beat_error_ms)
+          : 0.f;
   if (!g_timebase_ok || !g_have_last_event) {
     out->state = DSP_BEAT_STATE_LISTENING;
   } else if (!g_analysis) {
@@ -1547,6 +1978,14 @@ bool beat_analysis_set_param(const char *param, float value) {
     g_settle_s = value;
     return true;
   }
+  if (strcmp(param, "knockRatio") == 0 || strcmp(param, "knock_ratio") == 0) {
+    if (value != 0.f && !(value >= kKnockRatioMin && value <= kKnockRatioMax)) {
+      return false;
+    }
+    g_knock_ratio = value;
+    knock_reset();
+    return true;
+  }
   if (strcmp(param, "avgS") == 0 || strcmp(param, "avg_s") == 0) {
     if (!(value >= kAvgMinS && value <= kAvgMaxS)) {
       return false;
@@ -1584,6 +2023,10 @@ bool beat_analysis_get_param(const char *param, float *out) {
   }
   if (strcmp(param, "settleS") == 0 || strcmp(param, "settle_s") == 0) {
     *out = g_settle_s;
+    return true;
+  }
+  if (strcmp(param, "knockRatio") == 0 || strcmp(param, "knock_ratio") == 0) {
+    *out = g_knock_ratio;
     return true;
   }
   if (strcmp(param, "timingLandmark") == 0 ||

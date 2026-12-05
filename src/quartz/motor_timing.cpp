@@ -18,14 +18,26 @@ namespace {
 constexpr double kPi = 3.14159265358979323846;
 /** sqrt(π/2): sigma / mean|y| for Gaussian noise. */
 constexpr float kSigmaPerMeanAbs = 1.2533141373155003f;
-/** High-pass settling skipped before noise calibration (s). */
-constexpr double kSettleS = 0.02;
 /** Noise sub-block (s). */
 constexpr double kNoiseBlockS = 0.01;
 /** Quiet run that separates two bursts inside a group (s). */
 constexpr double kBurstGapS = 2e-3;
 /** Longest drive pulse (s), signal_spec.yaml drive_pulse_width_ms. */
 constexpr double kMaxDriveS = 20e-3;
+/** Longest group a detector restart may replace (s): interference bursts on
+ * the bench ring for up to ~1 ms; a drive pulse rings for 3 ms or more
+ * before its turn-off spike (often several times its start, ~8 ms in). */
+constexpr double kSpikeMaxS = 2e-3;
+/** Restart ratio for a burst that follows a quiet run of burst_gap. */
+constexpr float kRestartRatioAfterGap = 2.f;
+/** The (n, polarity) normal equations count as singular below this
+ * relative determinant det / (Σn'n'·Σp'p'), i.e. when polarity is all but a
+ * linear function of the step number (a few pulses, some missed). A real
+ * alternating train gives ~1; at 1e-12 a 5-pulse train got c = -5 s. */
+constexpr double kSingularRel = 1e-6;
+/** The jump test's polarity model is used from |d| >= this fraction of the
+ * jump threshold (5 µs at 20 µs). */
+constexpr double kPolarityModelMinFrac = 0.25;
 
 /**
  * The geometry at the highest supported rate, so the window capacity can be
@@ -33,7 +45,7 @@ constexpr double kMaxDriveS = 20e-3;
  */
 constexpr uint32_t max_window_len() {
   constexpr double fs = kMaxSampleRateHz;
-  constexpr auto peak_len = static_cast<uint32_t>(0.3e-3 * fs) + 2u;
+  constexpr auto peak_len = static_cast<uint32_t>(kLobe2SearchS * fs) + 2u;
   constexpr auto post = static_cast<uint32_t>(round_to_int(0.3e-3 * fs));
   return kPulsePreHistory + (peak_len - 1u + post) + 1u;
 }
@@ -77,6 +89,63 @@ double snap_to_allowed(double med) noexcept {
   return step;
 }
 
+/** Interval model of the jump test: an interval of dn steps from polarity
+ * p to q is expected to last dn·(step + t) + d·(q - p)/2 (s). */
+struct IntervalModel {
+  double t; /**< Median per-step interval minus the step (s). */
+  double d; /**< Polarity timing offset: +1 pulses lag -1 pulses by d. */
+};
+
+/**
+ * Fits the interval model to n intervals. Many watches alternate the drive
+ * polarity, and the timed edge can sit at a different place for the two
+ * (on the bench up to ~40 µs), so the intervals alternate long / short. A
+ * single median then lands on whichever kind is more numerous, and the
+ * other kind reads as jumps (false inhibition events that come and go with
+ * the pulse count). When both transitions (+ to - and - to +) make up at
+ * least a quarter of the intervals each, t and d come from their two
+ * medians, provided |d| >= min_d; otherwise d = 0 and t is the median of
+ * all, exactly as in the reference. Below min_d the single median cannot
+ * produce a false event (the two kinds differ by less than the threshold
+ * allows), and the class medians, each over half the intervals, would only
+ * add noise to the jump sizes.
+ *
+ * @param n   Intervals.
+ * @param min_d Smallest |d| (s) for which the two-class model is used.
+ * @param buf Scratch of at least n floats (not read).
+ * @param r   r(k): interval k per step minus the step (s).
+ * @param tr  tr(k): (pol[k+1] - pol[k]) / 2, i.e. -1, 0 or +1.
+ */
+template <typename R, typename T>
+IntervalModel interval_model(std::size_t n, double min_d, float *buf, R r,
+                             T tr) noexcept {
+  if (n == 0u) {
+    return IntervalModel{0.0, 0.0};
+  }
+  std::size_t np = 0u;
+  for (std::size_t k = 0; k < n; k++) {
+    if (tr(k) > 0) {
+      buf[np++] = r(k);
+    }
+  }
+  const double mp = np > 0u ? median_inplace(buf, np) : 0.0;
+  std::size_t nm = 0u;
+  for (std::size_t k = 0; k < n; k++) {
+    if (tr(k) < 0) {
+      buf[nm++] = r(k);
+    }
+  }
+  const double mm = nm > 0u ? median_inplace(buf, nm) : 0.0;
+  if (np > 0u && nm > 0u && 4u * np >= n && 4u * nm >= n &&
+      std::fabs(0.5 * (mp - mm)) >= min_d) {
+    return IntervalModel{0.5 * (mp + mm), 0.5 * (mp - mm)};
+  }
+  for (std::size_t k = 0; k < n; k++) {
+    buf[k] = r(k);
+  }
+  return IntervalModel{median_inplace(buf, n), 0.0};
+}
+
 } // namespace
 
 // ---------------------------------------------------------------- geometry
@@ -104,9 +173,18 @@ double snap_to_allowed(double med) noexcept {
  *    chop spikes of one drive pulse never count as a new burst;
  *  - max_drive 20 ms: the longest drive pulse in signal_spec.yaml.
  */
+double motor_settle_s(double notch_hz, double notch_q) noexcept {
+  if (!(notch_hz > 0.0)) {
+    return kDefaultSettleS;
+  }
+  return std::max(kNotchSettleMinS, 10.0 * notch_q / (kPi * notch_hz));
+}
+
 std::optional<PulseGeometry> PulseGeometry::for_rate(uint32_t fs_hz,
-                                                     double gap_s) noexcept {
-  if (fs_hz == 0u || fs_hz > kMaxSampleRateHz || !(gap_s > 0.0)) {
+                                                     double gap_s,
+                                                     double settle_s) noexcept {
+  if (fs_hz == 0u || fs_hz > kMaxSampleRateHz || !(gap_s > 0.0) ||
+      !(settle_s > 0.0)) {
     return std::nullopt;
   }
   const auto fs = static_cast<double>(fs_hz);
@@ -116,13 +194,15 @@ std::optional<PulseGeometry> PulseGeometry::for_rate(uint32_t fs_hz,
   // int() truncation and round() exactly as in detect_motor_pulses() and
   // timestamp_pulses(), so windows land on the same samples.
   g.peak_len = static_cast<uint32_t>(0.3e-3 * fs) + 2u;
+  g.lobe2_len = static_cast<uint32_t>(kLobe2SearchS * fs) + 2u;
   g.pre = static_cast<uint32_t>(round_to_int(0.2e-3 * fs));
   g.post = static_cast<uint32_t>(round_to_int(0.3e-3 * fs));
-  g.after = g.peak_len - 1u + g.post;
+  g.after = std::max(g.peak_len, g.lobe2_len) - 1u + g.post;
   g.window_len = kPulsePreHistory + g.after + 1u;
-  g.settle = static_cast<uint32_t>(round_to_int(kSettleS * fs));
+  g.settle = static_cast<uint32_t>(round_to_int(settle_s * fs));
   g.noise_block = static_cast<uint32_t>(round_to_int(kNoiseBlockS * fs));
   g.burst_gap = static_cast<uint32_t>(round_to_int(kBurstGapS * fs));
+  g.spike_max = static_cast<uint32_t>(round_to_int(kSpikeMaxS * fs));
   g.max_drive = static_cast<uint32_t>(round_to_int(kMaxDriveS * fs));
   if (g.window_len > kPulseWindowCap || g.pre > kPulsePreHistory ||
       g.noise_block == 0u) {
@@ -165,7 +245,7 @@ double threshold_timestamp(const PulseWindow &w) noexcept {
 /* Geometry first (it validates fs), then the parameters, then a full reset.
  * A failed configure leaves the previous configuration untouched. */
 bool PulseDetector::configure(uint32_t fs_hz, const Config &cfg) noexcept {
-  const auto g = PulseGeometry::for_rate(fs_hz, cfg.gap_s);
+  const auto g = PulseGeometry::for_rate(fs_hz, cfg.gap_s, cfg.settle_s);
   if (!g || !(cfg.k_sigma > 0.f)) {
     return false;
   }
@@ -196,6 +276,11 @@ void PulseDetector::reset(uint64_t first_index) noexcept {
   group_clipped_ = false;
   extras_ = 0u;
   i_first_ = 0u;
+  burst_start_ = 0u;
+  grp_peak_ = 0.f;
+  burst_ref_ = 0.f;
+  burst_ref_span_ = 0u;
+  burst_after_gap_ = false;
   last_over_ = 0u;
 }
 
@@ -301,7 +386,53 @@ bool PulseDetector::step_armed(uint64_t idx, float a, Event &ev) noexcept {
   bool produced = false;
   const bool over = a > thr_;
   if (group_open_) {
-    if (over) {
+    // Sub-bursts within the first peak_len samples of a burst that came
+    // after a long gap belong to it (a ringing edge can dip under the
+    // threshold for a sample or two before it peaks).
+    const bool in_gap_burst =
+        burst_after_gap_ && idx - burst_start_ < geo_.peak_len;
+    if (over && idx - last_over_ >= 2u && !in_gap_burst) {
+      // A new burst after at least one quiet sample (a drive pulse's own
+      // edge rises without one); its reference is the group's peak so far,
+      // and the group's span so far tells a brief spike (restart allowed)
+      // from a drive pulse that is still ringing (never restarted: its own
+      // turn-off spike, often several times its start, comes milliseconds
+      // later).
+      // A burst after a long quiet run (burst_gap) needs only
+      // kRestartRatioAfterGap: on the bench a 5 Hz interferer lands ~20 ms
+      // before some drive pulses, which are only ~2.5x as strong.
+      burst_start_ = idx;
+      burst_ref_ = grp_peak_;
+      burst_ref_span_ = last_over_ - i_first_;
+      burst_after_gap_ = idx - last_over_ >= geo_.burst_gap;
+    }
+    const float need =
+        burst_after_gap_
+            ? std::min(cfg_.restart_ratio, kRestartRatioAfterGap)
+            : cfg_.restart_ratio;
+    if (over && cfg_.restart_ratio > 0.f && burst_start_ != i_first_ &&
+        burst_ref_span_ <= geo_.spike_max &&
+        idx - burst_start_ < geo_.peak_len && a > need * burst_ref_) {
+      // A much stronger burst (within its first peak_len samples, so the
+      // edge has risen) after a quiet gap: the open group was a small
+      // disturbance just before a real pulse (on the bench a spike 0.3 ms
+      // before a drive pulse). Close it and start the pulse at the burst's
+      // first sample, as if the group had ended there (the gate drops the
+      // small one; a group closed before its window was captured never
+      // reached the gate at all).
+      ev.kind = EventKind::kGroupClosed;
+      ev.i_last = last_over_;
+      ev.extras = extras_;
+      ev.clipped = group_clipped_;
+      produced = true;
+      captured_ = false;
+      extras_ = 0u;
+      i_first_ = burst_start_;
+      last_over_ = idx;
+      grp_peak_ = a;
+      group_clipped_ = have_clip_ && last_clip_ + geo_.pre >= burst_start_;
+    } else if (over) {
+      grp_peak_ = std::max(grp_peak_, a);
       // A burst that starts after a quiet run, beyond the longest drive
       // pulse, is a detection/correction pulse: log it, do not time it.
       if (idx - last_over_ >= geo_.burst_gap &&
@@ -331,6 +462,8 @@ bool PulseDetector::step_armed(uint64_t idx, float a, Event &ev) noexcept {
     captured_ = false;
     extras_ = 0u;
     i_first_ = idx;
+    burst_start_ = idx;
+    grp_peak_ = a;
     last_over_ = idx;
     group_clipped_ = have_clip_ && last_clip_ + geo_.pre >= idx;
   }
@@ -379,6 +512,29 @@ void PulseDetector::capture_window() noexcept {
       best = kPulsePreHistory + j;
     }
   }
+  // The first two lobes (sign runs from the onset), for MotorTiming's lobe
+  // selection: the first lobe's peak and the second lobe's argmax.
+  const bool first_positive = w.y[kPulsePreHistory] > 0.f;
+  w.lobe1_peak = 0.f;
+  w.peak2 = 0.f;
+  w.i_peak2 = w.start + kPulsePreHistory;
+  int lobe = 1;
+  for (uint32_t j = 0; j < geo_.lobe2_len; j++) {
+    const float v = w.y[kPulsePreHistory + j];
+    const bool positive = v > 0.f;
+    if (lobe == 1 && positive != first_positive) {
+      lobe = 2;
+    } else if (lobe == 2 && positive == first_positive) {
+      break; // the second lobe has ended
+    }
+    const float a = std::fabs(v);
+    if (lobe == 1) {
+      w.lobe1_peak = std::max(w.lobe1_peak, a);
+    } else if (a > w.peak2) {
+      w.peak2 = a;
+      w.i_peak2 = w.start + kPulsePreHistory + j;
+    }
+  }
   w.i_peak = w.start + best;
   w.polarity = static_cast<int8_t>(w.y[best] > 0.f   ? 1
                                    : w.y[best] < 0.f ? -1
@@ -388,17 +544,30 @@ void PulseDetector::capture_window() noexcept {
 
 // ------------------------------------------------------------------- xcorr
 
-/* The 512-point instance points only at constant CMSIS tables, so it is
- * valid wherever the object lives. */
-XcorrTimestamper::XcorrTimestamper() noexcept {
-  arm_rfft_fast_init_f32(&rfft_, static_cast<uint16_t>(kFftLen));
-}
+// The xcorr loops run per pulse on the capture path; the project builds -Os,
+// which leaves these short float loops latency-bound on the M33.
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC push_options
+#pragma GCC optimize("O3")
+#endif
+
+// On the target the hot xcorr functions run from RAM (.time_critical, which
+// the Pico linker script places in SRAM), not through the flash XIP cache
+// that core 1 shares. Host builds ignore it.
+#if defined(__arm__) && !defined(__GNUC_PYTHON__)
+#define QUARTZ_RAM_FUNC __attribute__((section(".time_critical.quartz")))
+#else
+#define QUARTZ_RAM_FUNC
+#endif
+
+/* Tables are set up by configure(), once n and m are known. */
+XcorrTimestamper::XcorrTimestamper() noexcept = default;
 
 /*
  * m = 1 << ceil(log2(2n)), as in _frac_xcorr: zero-padding to at least 2n
  * makes the circular correlation equal to the linear one (lags -(n-1)..n-1
- * do not wrap). n = 24 gives m = 64 and n = 48 gives m = 128. The
- * 512-point transform then needs a stride 512/m >= 4. The twiddles
+ * do not wrap). n = 12 (24 kHz) gives m = 32, n = 24 m = 64 and n = 48
+ * m = 128. twiddle_m_ holds e^{2πik/m} for the m-point DFTs. The twiddles
  * e^{2πit/n} serve both the forward and inverse n-point DFTs in
  * fractional_shift().
  */
@@ -411,16 +580,22 @@ bool XcorrTimestamper::configure(std::size_t seg_len) noexcept {
   while (m < 2u * seg_len) {
     m <<= 1u;
   }
-  if (m > 128u || m < 8u) {
+  if (m > kMaxM || m < 8u) {
     return false;
   }
   n_ = seg_len;
   m_ = m;
-  stride_ = kFftLen / m;
+  for (std::size_t k = 0; k < m_; k++) {
+    const double a =
+        2.0 * kPi * static_cast<double>(k) / static_cast<double>(m_);
+    twiddle_m_[k] = {static_cast<float>(std::cos(a)),
+                     static_cast<float>(std::sin(a))};
+  }
   for (std::size_t t = 0; t < n_; t++) {
     const double a =
         2.0 * kPi * static_cast<double>(t) / static_cast<double>(n_);
-    twiddle_[t] = {std::cos(a), std::sin(a)};
+    twiddle_[t] = {static_cast<float>(std::cos(a)),
+                   static_cast<float>(std::sin(a))};
   }
   reset();
   return true;
@@ -442,6 +617,8 @@ std::size_t XcorrTimestamper::add_template_pulse(const float *seg,
     return pending_count_;
   }
   std::copy(seg, seg + n_, pending_[pending_count_].begin());
+  spectrum(seg, pending_spec_[pending_count_]);
+  n_spectrum(seg, pending_nspec_[pending_count_]);
   pending_start_[pending_count_] = seg_start;
   pending_lag_[pending_count_] = 0.0;
   pending_count_++;
@@ -461,7 +638,7 @@ std::size_t XcorrTimestamper::add_template_pulse(const float *seg,
  * measured against the final template, and the pending timestamps
  * (segment start + lag) come from them.
  */
-void XcorrTimestamper::rebuild() noexcept {
+QUARTZ_RAM_FUNC void XcorrTimestamper::rebuild() noexcept {
   const auto inv = 1.f / static_cast<float>(pending_count_);
   std::array<float, kSegCap> acc{};
   for (std::size_t p = 0; p < pending_count_; p++) {
@@ -477,8 +654,9 @@ void XcorrTimestamper::rebuild() noexcept {
     set_template(acc.data());
     std::array<float, kSegCap> next{};
     for (std::size_t p = 0; p < pending_count_; p++) {
-      fractional_shift(pending_[p].data(), lag(pending_[p].data()),
-                       shifted.data());
+      shift_spectrum(pending_nspec_[p],
+                     lag_with_spectrum(pending_[p].data(), pending_spec_[p]),
+                     shifted.data());
       for (std::size_t t = 0; t < n_; t++) {
         next[t] += shifted[t];
       }
@@ -489,7 +667,7 @@ void XcorrTimestamper::rebuild() noexcept {
   }
   set_template(acc.data());
   for (std::size_t p = 0; p < pending_count_; p++) {
-    pending_lag_[p] = lag(pending_[p].data());
+    pending_lag_[p] = lag_with_spectrum(pending_[p].data(), pending_spec_[p]);
   }
 }
 
@@ -500,31 +678,26 @@ void XcorrTimestamper::set_template(const float *tmpl) noexcept {
 }
 
 /*
- * Bin decimation. For x of length n <= m zero-padded to 512:
- *   X512[j·512/m] = Σ x[t]·e^{-2πi·(j·512/m)·t/512} = Σ x[t]·e^{-2πi·j·t/m}
- *                 = Xm[j],
- * so every (512/m)-th bin of the vendored 512-point CMSIS real FFT is the
- * reference's rfft(seg, m) bin. Bins j = 1..m/2-1 sit at packed slots
- * 2b and 2b+1. The m-point Nyquist bin j = m/2 always maps to b = 256, the
- * 512-point Nyquist, which CMSIS packs (real only) in slot 1. Slot 0 holds
- * the DC bin.
+ * rfft(seg, m), bins 0..m/2: X_j = Σ_{t<n} seg[t]·e^{-2πi·j·t/m} (the
+ * zero padding contributes nothing), by direct DFT with the m-point
+ * twiddles; (j·t) mod m is a mask because m is a power of two.
  */
-void XcorrTimestamper::spectrum(const float *seg,
+QUARTZ_RAM_FUNC void XcorrTimestamper::spectrum(const float *seg,
                                 std::array<BinF, kMaxBins> &out) noexcept {
-  fft_in_.fill(0.f);
-  std::copy(seg, seg + n_, fft_in_.begin());
-  arm_rfft_fast_f32(&rfft_, fft_in_.data(), fft_out_.data(), 0u);
-  // Packed CMSIS output: [Re X0, Re X256, Re X1, Im X1, ...]. Bin j of the
-  // m-point transform of the zero-padded segment is bin j·(512/m) here; its
-  // Nyquist bin j = m/2 is therefore always the 512-point Nyquist (bin 256,
-  // real, packed in slot 1).
   const std::size_t half = m_ / 2u;
-  out[0] = {fft_out_[0], 0.f};
-  for (std::size_t j = 1; j < half; j++) {
-    const std::size_t b = j * stride_;
-    out[j] = {fft_out_[2u * b], fft_out_[2u * b + 1u]};
+  const std::size_t mask = m_ - 1u;
+  for (std::size_t j = 0; j <= half; j++) {
+    float re = 0.f;
+    float im = 0.f;
+    std::size_t idx = 0u;
+    for (std::size_t t = 0; t < n_; t++) {
+      const BinF &w = twiddle_m_[idx];
+      re += seg[t] * w.re;
+      im -= seg[t] * w.im;
+      idx = (idx + j) & mask;
+    }
+    out[j] = {re, im};
   }
-  out[half] = {fft_out_[1], 0.f};
 }
 
 /*
@@ -533,26 +706,28 @@ void XcorrTimestamper::spectrum(const float *seg,
  *   r(q) = Re R0 + 2·Σ_{j=1}^{m/2} Re(R_j·e^{2πi·j·q/N}).
  * Every j <= m/2 < N/2 is an interior bin of the N-point transform, so all
  * of them count twice. The imaginary part of R0 is dropped, as irfft drops
- * it. The phasor e^{2πiq/N} is computed once, and its powers come from
- * repeated multiplication (m/2 <= 64 steps, double).
+ * it. The phasor e^{2πiq/N} is computed once (float sin/cos of an angle
+ * below 2π: ~4e-7 rad), and its powers come from repeated float
+ * multiplication (m/2 <= 64 steps, error ~j·6e-8).
  */
-double XcorrTimestamper::fine_correlation(const std::array<BinD, kMaxBins> &r,
-                                          int64_t q) const noexcept {
+QUARTZ_RAM_FUNC float XcorrTimestamper::fine_correlation(const std::array<BinF, kMaxBins> &r,
+                                         int64_t q) const noexcept {
   const auto big_n = static_cast<int64_t>(m_ * kUpsample);
   q %= big_n;
   if (q < 0) {
     q += big_n;
   }
-  const double ang =
-      2.0 * kPi * static_cast<double>(q) / static_cast<double>(big_n);
-  const double wr = std::cos(ang);
-  const double wi = std::sin(ang);
-  double zr = wr; // z = w^j, advanced by one complex multiply per bin
-  double zi = wi;
-  double acc = r[0].re;
+  constexpr float kTwoPiF = 6.28318530717958647692f;
+  const float ang =
+      kTwoPiF * static_cast<float>(q) / static_cast<float>(big_n);
+  const float wr = std::cos(ang);
+  const float wi = std::sin(ang);
+  float zr = wr; // z = w^j, advanced by one complex multiply per bin
+  float zi = wi;
+  float acc = r[0].re;
   for (std::size_t j = 1; j <= m_ / 2u; j++) {
-    acc += 2.0 * (r[j].re * zr - r[j].im * zi); // Re(R_j·z)
-    const double nr = zr * wr - zi * wi;
+    acc += 2.f * (r[j].re * zr - r[j].im * zi); // Re(R_j·z)
+    const float nr = zr * wr - zi * wi;
     zi = zr * wi + zi * wr;
     zr = nr;
   }
@@ -562,66 +737,102 @@ double XcorrTimestamper::fine_correlation(const std::array<BinD, kMaxBins> &r,
 /*
  * _frac_xcorr(seg, tmpl, up=64):
  *  1. R = S·conj(T) on bins 0..m/2 (S from spectrum(), T cached);
- *  2. coarse correlation: R placed in bins 0..m/2 of a 512-point inverse
- *     CMSIS rfft evaluates the same trigonometric polynomial at
- *     q = c·N/512, i.e. on a grid of m/512 sample (1/8 sample for m = 64),
- *     and arm_max_f32 locates its peak;
+ *  2. coarse correlation: irfft(R, m), the correlation at integer lags,
+ *     evaluated directly in the time domain (equal for m >= 2n zero
+ *     padding), and its maximum;
  *  3. fine search: the reference's argmax over all N = m·64 points of
  *     irfft(R, N). The correlation of these smooth segments has a single
- *     main lobe several samples wide, so its maximum lies within one coarse
- *     step of the coarse maximum. fine_correlation() is evaluated over ±2
- *     coarse steps (65 points at m = 64) rather than all 4096;
+ *     main lobe several samples wide, so its maximum lies within half a
+ *     sample of the integer maximum. fine_correlation() is evaluated at
+ *     1/8 sample over ±1/2 sample (9 points), then at 1/64 sample over
+ *     ±1/16 around the best of those (8 more) - 19 points with the parabola,
+ *     instead of all 4096;
  *  4. parabolic refinement through r(q-1), r(q), r(q+1), as in the
  *     reference: d = ½(a - c)/(a - 2b + c), lag = (q + d)/up;
  *  5. lag > m/2 wraps to lag - m (the circular lag of a negative delay).
- * The result matches the reference to ~1e-6 sample on identical input. The
- * spectra are float32, but the correlation is evaluated in double.
+ * Everything is float32 except the final parabola; the lag matches the
+ * double reference to ~1e-4 sample. Cost on the M33: about 0.2 ms.
  */
-double XcorrTimestamper::lag(const float *seg) noexcept {
+QUARTZ_RAM_FUNC double XcorrTimestamper::lag(const float *seg) noexcept {
   std::array<BinF, kMaxBins> s{};
   spectrum(seg, s);
-  // R = S·conj(T) in double: (sr + i·si)(tr - i·ti).
-  std::array<BinD, kMaxBins> r{};
+  return lag_with_spectrum(seg, s);
+}
+
+QUARTZ_RAM_FUNC double
+XcorrTimestamper::lag_with_spectrum(const float *seg,
+                                    const std::array<BinF, kMaxBins> &s) noexcept {
+  // R = S·conj(T): (sr + i·si)(tr - i·ti).
+  std::array<BinF, kMaxBins> r{};
   const std::size_t bins = m_ / 2u + 1u;
   for (std::size_t j = 0; j < bins; j++) {
-    const auto sr = static_cast<double>(s[j].re);
-    const auto si = static_cast<double>(s[j].im);
-    const auto tr = static_cast<double>(tmpl_spec_[j].re);
-    const auto ti = static_cast<double>(tmpl_spec_[j].im);
+    const float sr = s[j].re;
+    const float si = s[j].im;
+    const float tr = tmpl_spec_[j].re;
+    const float ti = tmpl_spec_[j].im;
     r[j] = {sr * tr + si * ti, si * tr - sr * ti};
   }
-  // Coarse correlation on a (m/512)-sample grid: CMSIS inverse real FFT of
-  // the cross-spectrum placed in bins 0..m/2 of a 512-point spectrum.
-  fft_in_.fill(0.f);
-  fft_in_[0] = static_cast<float>(r[0].re);
-  for (std::size_t j = 1; j < bins; j++) {
-    fft_in_[2u * j] = static_cast<float>(r[j].re);
-    fft_in_[2u * j + 1u] = static_cast<float>(r[j].im);
-  }
-  arm_rfft_fast_f32(&rfft_, fft_in_.data(), fft_out_.data(), 1u);
+  // Correlation at integer lags: irfft(S·conj(T), m)(i) = Σ_k s[k]·t[k-i]
+  // (index mod m). With m >= 2n zero padding the circular correlation is
+  // the linear one, so only |i| < n is non-zero and it is evaluated
+  // directly in the time domain (n² real products instead of an m-point
+  // inverse DFT). i < 0 is reported as i + m, as the transform would.
   float coarse_max = 0.f;
   uint32_t coarse_idx = 0u;
-  arm_max_f32(fft_out_.data(), static_cast<uint32_t>(kFftLen), &coarse_max,
-              &coarse_idx);
+  const auto n = static_cast<int>(n_);
+  for (int i = -(n - 1); i <= n - 1; i++) {
+    const int k0 = i > 0 ? i : 0;
+    const int k1 = i < 0 ? n + i : n; // k - i < n
+    float acc = 0.f;
+    for (int k = k0; k < k1; k++) {
+      acc += seg[k] * tmpl_[static_cast<std::size_t>(k - i)];
+    }
+    if (i == -(n - 1) || acc > coarse_max) {
+      coarse_max = acc;
+      coarse_idx = static_cast<uint32_t>(i < 0 ? i + static_cast<int>(m_) : i);
+    }
+  }
 
-  // Refine on the reference's fine grid (N = m·64 points): coarse point c is
-  // fine point c·N/512; search two coarse steps either side.
+  // Refine on the reference's fine grid (N = m·64): the integer lag i is
+  // fine point i·64. First 1/8 sample (8 fine points) over ±1/2 sample,
+  // then single fine points over ±1/16 sample around the best.
   const auto big_n = static_cast<int64_t>(m_ * kUpsample);
-  const int64_t coarse_step = big_n / static_cast<int64_t>(kFftLen);
-  const int64_t qc = static_cast<int64_t>(coarse_idx) * coarse_step;
+  constexpr int64_t kStep8 = static_cast<int64_t>(kUpsample) / 8;
+  const int64_t qc = static_cast<int64_t>(coarse_idx) *
+                     static_cast<int64_t>(kUpsample);
   int64_t best_q = qc;
-  double best = fine_correlation(r, qc);
-  for (int64_t q = qc - 2 * coarse_step; q <= qc + 2 * coarse_step; q++) {
-    const double v = fine_correlation(r, q);
+  float best = fine_correlation(r, qc);
+  for (int64_t k = -4; k <= 4; k++) {
+    if (k == 0) {
+      continue;
+    }
+    const int64_t q = qc + k * kStep8;
+    const float v = fine_correlation(r, q);
+    if (v > best) {
+      best = v;
+      best_q = q;
+    }
+  }
+  const int64_t q8 = best_q;
+  for (int64_t k = -kStep8 / 2; k <= kStep8 / 2; k++) {
+    if (k == 0) {
+      continue;
+    }
+    const int64_t q = q8 + k;
+    const float v = fine_correlation(r, q);
     if (v > best) {
       best = v;
       best_q = q;
     }
   }
   best_q = ((best_q % big_n) + big_n) % big_n;
-  const double a = fine_correlation(r, best_q - 1);
-  const double c = fine_correlation(r, best_q + 1);
-  const double den = a - 2.0 * best + c;
+  // Parabola through the three points; the second difference is taken in
+  // float (|a - 2b + c| is ~1e-4 of b on this grid, well above round-off).
+  const float af = fine_correlation(r, best_q - 1);
+  const float cf = fine_correlation(r, best_q + 1);
+  const auto a = static_cast<double>(af);
+  const auto c = static_cast<double>(cf);
+  const double den = static_cast<double>((af - best) + (cf - best));
   const double d = (den != 0.0) ? 0.5 * (a - c) / den : 0.0;
   double lag_samples =
       (static_cast<double>(best_q) + d) / static_cast<double>(kUpsample);
@@ -639,45 +850,80 @@ double XcorrTimestamper::lag(const float *seg) noexcept {
  * table: 13 x 24 multiplies forward and the same inverse, a few thousand
  * operations per pulse, only while the template is being built.
  */
-void XcorrTimestamper::fractional_shift(const float *seg, double lag,
+QUARTZ_RAM_FUNC void XcorrTimestamper::fractional_shift(const float *seg, double lag,
                                         float *out) const noexcept {
-  // irfft(rfft(s, n) · exp(2πi·(j/n)·lag), n) by direct n-point DFT (n <=
-  // 64), with numpy's irfft conventions: DC and (even n) Nyquist imaginary
-  // parts are dropped, interior bins count twice.
+  std::array<BinF, kSegCap / 2u + 1u> x{};
+  n_spectrum(seg, x);
+  shift_spectrum(x, lag, out);
+}
+
+/* X_j = Σ s[t]·e^{-2πi·j·t/n}, j = 0..n/2 (n-point, conjugated twiddle). */
+QUARTZ_RAM_FUNC void
+XcorrTimestamper::n_spectrum(const float *seg,
+                             std::array<BinF, kSegCap / 2u + 1u> &x)
+    const noexcept {
+  const std::size_t n = n_;
+  for (std::size_t j = 0; j <= n / 2u; j++) {
+    float xr = 0.f;
+    float xi = 0.f;
+    std::size_t idx = 0u; // (j·t) mod n, advanced without a division
+    for (std::size_t t = 0; t < n; t++) {
+      const BinF &w = twiddle_[idx];
+      xr += seg[t] * w.re;
+      xi -= seg[t] * w.im;
+      idx += j;
+      if (idx >= n) {
+        idx -= n;
+      }
+    }
+    x[j] = {xr, xi};
+  }
+}
+
+/* irfft(X·e^{2πi·(j/n)·lag}, n) with numpy's conventions: DC and (even n)
+ * Nyquist imaginary parts are dropped, interior bins count twice. */
+QUARTZ_RAM_FUNC void XcorrTimestamper::shift_spectrum(
+    const std::array<BinF, kSegCap / 2u + 1u> &x, double lag,
+    float *out) const noexcept {
   const std::size_t n = n_;
   const std::size_t half = n / 2u;
-  std::array<BinD, kSegCap / 2u + 1u> y{};
+  std::array<BinF, kSegCap / 2u + 1u> y{};
+  constexpr float kTwoPiF = 6.28318530717958647692f;
   for (std::size_t j = 0; j <= half; j++) {
-    // X_j = Σ s[t]·e^{-2πi·j·t/n} (conjugated twiddle).
-    double xr = 0.0;
-    double xi = 0.0;
-    for (std::size_t t = 0; t < n; t++) {
-      const BinD &w = twiddle_[(j * t) % n];
-      xr += static_cast<double>(seg[t]) * w.re;
-      xi -= static_cast<double>(seg[t]) * w.im;
-    }
-    // Y_j = X_j·e^{2πi·j·lag/n}.
-    const double a =
-        2.0 * kPi * static_cast<double>(j) * lag / static_cast<double>(n);
-    const double cr = std::cos(a);
-    const double ci = std::sin(a);
-    y[j] = {xr * cr - xi * ci, xr * ci + xi * cr};
+    // Y_j = X_j·e^{2πi·j·lag/n}. The cycles j·lag/n are reduced to
+    // [0, 1) first (one double product per bin), so the float angle stays
+    // below 2π whatever the lag.
+    double cyc = static_cast<double>(j) * lag / static_cast<double>(n);
+    cyc -= std::floor(cyc);
+    const float a = kTwoPiF * static_cast<float>(cyc);
+    const float cr = std::cos(a);
+    const float ci = std::sin(a);
+    y[j] = {x[j].re * cr - x[j].im * ci, x[j].re * ci + x[j].im * cr};
   }
   const bool even = (n & 1u) == 0u;
   const std::size_t last_interior = even ? half - 1u : half;
-  const double inv_n = 1.0 / static_cast<double>(n);
+  const float inv_n = 1.f / static_cast<float>(n);
   for (std::size_t t = 0; t < n; t++) {
-    double acc = y[0].re;
+    float acc = y[0].re;
+    std::size_t idx = t; // (j·t) mod n for j = 1, advanced by t per j
     for (std::size_t j = 1; j <= last_interior; j++) {
-      const BinD &w = twiddle_[(j * t) % n];
-      acc += 2.0 * (y[j].re * w.re - y[j].im * w.im); // Re(Y_j·e^{iθ})
+      const BinF &w = twiddle_[idx];
+      acc += 2.f * (y[j].re * w.re - y[j].im * w.im); // Re(Y_j·e^{iθ})
+      idx += t;
+      if (idx >= n) {
+        idx -= n;
+      }
     }
     if (even) {
-      acc += y[half].re * (((t & 1u) != 0u) ? -1.0 : 1.0);
+      acc += y[half].re * (((t & 1u) != 0u) ? -1.f : 1.f);
     }
-    out[t] = static_cast<float>(acc * inv_n);
+    out[t] = acc * inv_n;
   }
 }
+
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC pop_options
+#endif
 
 // --------------------------------------------------------------------- fit
 
@@ -765,8 +1011,8 @@ double MotorRateFit::scratch_median(std::size_t n) noexcept {
  *   so two passes over each (means, then centred sums) suffice. The total
  *   is O(N), with no per-segment storage.
  *   Degenerate cases: Σn'n' = 0 (every segment a single pulse) gives no
- *   slope; Σp'p' = 0 or a singular 2x2 (polarity constant within segments)
- *   falls back to c = 0, the component lstsq's minimum-norm solution
+ *   slope; Σp'p' = 0 or a (nearly, kSingularRel) singular 2x2 (polarity
+ *   constant within segments, or nearly linear in n) falls back to c = 0, the component lstsq's minimum-norm solution
  *   would also leave at zero.
  *   The residual RMS uses a third pass. Σt'² - b·Σn't' - c·Σp't' would be
  *   faster, but it cancels catastrophically (µs residuals against
@@ -810,15 +1056,23 @@ std::optional<MotorRate> MotorRateFit::solve() noexcept {
 
   // 3. Median interval per step, held as a float offset from the step so
   //    the median keeps sub-ns resolution; then the event test.
-  for (std::size_t k = 0; k + 1u < big_k; k++) {
-    const double iv = rel_s(k + 1u) - rel_s(k);
-    const double dn = step_no(k + 1u) - step_no(k);
-    scratch_[k] = static_cast<float>(iv / std::max(dn, 1.0) - step);
-  }
-  const double med_iv = step + scratch_median(big_k - 1u);
+  //    The polarity-aware interval model (interval_model()) replaces the
+  //    single median when the drive polarity alternates.
+  const IntervalModel model = interval_model(
+      big_k - 1u, kPolarityModelMinFrac * cfg_.jump_threshold_us * 1e-6,
+      scratch_.data(),
+      [&](std::size_t k) {
+        const double iv = rel_s(k + 1u) - rel_s(k);
+        const double dn = step_no(k + 1u) - step_no(k);
+        return static_cast<float>(iv / std::max(dn, 1.0) - step);
+      },
+      [&](std::size_t k) { return (polarity(k + 1u) - polarity(k)) / 2; });
+  const double med_iv = step + model.t;
   const double thr_s = cfg_.jump_threshold_us * 1e-6;
   const auto dev = [&](std::size_t k) {
-    return (rel_s(k + 1u) - rel_s(k)) - (step_no(k + 1u) - step_no(k)) * med_iv;
+    return (rel_s(k + 1u) - rel_s(k)) -
+           (step_no(k + 1u) - step_no(k)) * med_iv -
+           0.5 * static_cast<double>(polarity(k + 1u) - polarity(k)) * model.d;
   };
   const auto is_event = [&](std::size_t k) {
     return k + 1u < big_k && dev(k) > thr_s;
@@ -905,7 +1159,7 @@ std::optional<MotorRate> MotorRateFit::solve() noexcept {
   double b = 0.0;
   double c = 0.0;
   const double det = snn * spp - snp * snp;
-  if (spp > 0.0 && det > 1e-12 * snn * spp) {
+  if (spp > 0.0 && det > kSingularRel * snn * spp) {
     b = (snt * spp - snp * spt) / det;
     c = (snn * spt - snp * snt) / det;
   } else {
@@ -1028,14 +1282,29 @@ void MotorRateFit::inc_restart(double step) noexcept {
   inc_.step = step;
   inc_.t_ref = t_[slot(0u)];
   const std::size_t m = std::min(kEventWindow, count_ - 1u);
+  const IntervalModel model = interval_model(
+      m, kPolarityModelMinFrac * cfg_.jump_threshold_us * 1e-6,
+      scratch_.data(),
+      [&](std::size_t k) {
+        const double iv = rel_s(k + 1u) - rel_s(k);
+        const double dn =
+            static_cast<double>(std::llround(rel_s(k + 1u) / step)) -
+            static_cast<double>(std::llround(rel_s(k) / step));
+        return static_cast<float>(iv / std::max(dn, 1.0) - step);
+      },
+      [&](std::size_t k) { return (polarity(k + 1u) - polarity(k)) / 2; });
+  inc_.frozen_med = step + model.t;
+  inc_.frozen_d = model.d;
+  // The frame stays the plain median per-step interval (any value near the
+  // period works; this one keeps the round-off of the moment sums as it
+  // was, which matters only for nearly singular short fits).
   for (std::size_t k = 0; k < m; k++) {
     const double iv = rel_s(k + 1u) - rel_s(k);
     const double dn = static_cast<double>(std::llround(rel_s(k + 1u) / step)) -
                       static_cast<double>(std::llround(rel_s(k) / step));
     scratch_[k] = static_cast<float>(iv / std::max(dn, 1.0) - step);
   }
-  inc_.frozen_med = step + (m > 0u ? scratch_median(m) : 0.0);
-  inc_.frame = inc_.frozen_med;
+  inc_.frame = step + (m > 0u ? scratch_median(m) : 0.0);
   inc_.frozen_count = m;
 }
 
@@ -1115,18 +1384,27 @@ void MotorRateFit::inc_ingest(std::size_t k) noexcept {
   } else {
     const double iv = t - inc_.prev_t;
     const double dn = n - inc_.prev_n;
+    const int tr = (pol - inc_.prev_pol) / 2;
     inc_.win_ratio[inc_.win_head] =
         static_cast<float>(iv / std::max(dn, 1.0) - inc_.step);
+    inc_.win_tr[inc_.win_head] = static_cast<int8_t>(tr);
     inc_.win_iv[inc_.win_head] = static_cast<float>(iv);
     inc_.win_head = (inc_.win_head + 1u) % kEventWindow;
     inc_.win_n = std::min(inc_.win_n + 1u, kEventWindow);
     double med = inc_.frozen_med;
+    double d = inc_.frozen_d;
     if (inc_.intervals >= kEventWindow) {
-      std::array<float, kEventWindow> tmp = inc_.win_ratio;
-      med = inc_.step + median_inplace(tmp.data(), inc_.win_n);
+      std::array<float, kEventWindow> tmp{};
+      const IntervalModel model = interval_model(
+          inc_.win_n, kPolarityModelMinFrac * cfg_.jump_threshold_us * 1e-6,
+          tmp.data(),
+          [&](std::size_t i) { return inc_.win_ratio[i]; },
+          [&](std::size_t i) { return static_cast<int>(inc_.win_tr[i]); });
+      med = inc_.step + model.t;
+      d = model.d;
     }
     inc_.intervals++;
-    const double dev = iv - dn * med;
+    const double dev = iv - dn * med - static_cast<double>(tr) * d;
     if (dev > cfg_.jump_threshold_us * 1e-6) {
       inc_event(t, n, pol, dev);
     }
@@ -1152,6 +1430,7 @@ void MotorRateFit::inc_ingest(std::size_t k) noexcept {
   inc_.have_prev = true;
   inc_.prev_t = t;
   inc_.prev_n = n;
+  inc_.prev_pol = pol;
   inc_.t_last = t;
   inc_.pulses++;
 }
@@ -1185,7 +1464,7 @@ std::optional<MotorRate> MotorRateFit::inc_result() const noexcept {
   double bp = 0.0;
   double c = 0.0;
   const double det = snn * spp - snp * snp;
-  if (spp > 0.0 && det > 1e-12 * snn * spp) {
+  if (spp > 0.0 && det > kSingularRel * snn * spp) {
     bp = (snu * spp - snp * spu) / det;
     c = (snn * spu - snp * snu) / det;
   } else {
@@ -1303,12 +1582,15 @@ std::optional<MotorRate> MotorRateFit::solve_incremental() noexcept {
 /* Detector first (it validates fs and supplies pre/post for the xcorr
  * segment), then the correlator, the high-pass and the fit. */
 bool MotorTiming::configure(uint32_t fs_hz, const Config &cfg) noexcept {
-  if (!det_.configure(fs_hz, cfg.detector)) {
+  PulseDetector::Config det = cfg.detector;
+  det.settle_s = motor_settle_s(cfg.filter.notch_hz, cfg.filter.notch_q);
+  det.restart_ratio = cfg.gate_ratio > 0.f ? 1.f / cfg.gate_ratio : 0.f;
+  if (!det_.configure(fs_hz, det)) {
     return false;
   }
   const PulseGeometry &g = det_.geometry();
   if (!xcorr_.configure(g.pre + g.post) ||
-      !hpf_.configure(static_cast<double>(fs_hz), kMotorHighpassHz)) {
+      !filt_.configure(static_cast<double>(fs_hz), cfg.filter)) {
     return false;
   }
   fs_hz_ = fs_hz;
@@ -1321,7 +1603,7 @@ bool MotorTiming::configure(uint32_t fs_hz, const Config &cfg) noexcept {
 /* Everything restarts; the absolute index origin goes to the detector,
  * which numbers samples and therefore timestamps. */
 void MotorTiming::reset(uint64_t first_index) noexcept {
-  hpf_.reset();
+  filt_.reset();
   det_.reset(first_index);
   xcorr_.reset();
   fit_.reset();
@@ -1330,6 +1612,22 @@ void MotorTiming::reset(uint64_t first_index) noexcept {
   extras_ = 0u;
   clipped_pulses_ = 0u;
   clipped_ = false;
+  held_n_ = 0u;
+  gate_ready_ = false;
+  use_second_ = cfg_.lobe == LobeSelect::kSecond;
+  ref_n_ = 0u;
+  ref_head_ = 0u;
+  rej_run_ = 0u;
+  gated_ = 0u;
+  off_grid_ = 0u;
+  grid_n_ = 0u;
+  grid_first_t_ = 0.0;
+  grid_last_t_ = 0.0;
+  grid_step_ = 0.0;
+  grid_k_ = 0.0;
+  cand_n_ = 0u;
+  relock_ = false;
+  last_ = LastPulse::kNone;
 }
 
 /*
@@ -1346,7 +1644,7 @@ void MotorTiming::process(const int32_t *codes, std::size_t n) noexcept {
   while (n > 0u) {
     const std::size_t len = std::min(n, kChunk);
     clipped_ = codes_to_float(codes, buf_.data(), len) || clipped_;
-    hpf_.process(buf_.data(), buf_.data(), len);
+    filt_.process(buf_.data(), buf_.data(), len);
     std::size_t done = 0u;
     while (done < len) {
       PulseDetector::Event ev{};
@@ -1359,6 +1657,26 @@ void MotorTiming::process(const int32_t *codes, std::size_t n) noexcept {
     }
     codes += len;
     n -= len;
+    // Gate warm-up ends on signal time, checked once per chunk; then the
+    // accepted held pulses are released one per chunk, so their timestamp
+    // work (an xcorr template rebuild each) never piles up in one block.
+    if (!gate_ready_ && held_n_ > 0u &&
+        static_cast<double>(det_.next_index() - held_[0].w.i_first) >=
+            kGateWarmupS * static_cast<double>(fs_hz_)) {
+      finish_gate_warmup();
+    }
+    if (gate_ready_ && held_n_ > 0u) {
+      release_held();
+    }
+    // Learning slots also close on signal time (a short record, or a long
+    // step, may end before another pulse comes).
+    if (grid_step_ <= 0.0 && cand_n_ > 0u) {
+      const LastPulse fate =
+          try_learn(static_cast<double>(det_.next_index()));
+      if (fate != LastPulse::kLearning && last_ == LastPulse::kLearning) {
+        last_ = fate;
+      }
+    }
   }
 }
 
@@ -1376,29 +1694,373 @@ void MotorTiming::process(const int32_t *codes, std::size_t n) noexcept {
  * every rate.
  */
 void MotorTiming::on_window(const PulseWindow &w) noexcept {
-  PulseInfo info{};
-  info.sequence = pulses_;
-  info.i_first = w.i_first;
-  info.i_peak = w.i_peak;
-  info.peak = w.peak;
-  info.polarity = w.polarity;
-  info.t_samples = threshold_timestamp(w);
+  if (!(cfg_.gate_ratio > 0.f)) {
+    last_ = accept_window(w, nullptr);
+    return;
+  }
+  if (!gate_ready_) {
+    hold(w);
+    if (held_n_ == kGateHoldMax) {
+      finish_gate_warmup();
+    }
+    return;
+  }
+  const float ref = gate_reference();
+  if (w.peak * cfg_.gate_ratio > ref) {
+    // Much stronger than the reference: the watch moved closer (or the
+    // reference was interference). Restart the reference from this pulse.
+    ref_n_ = 0u;
+    ref_head_ = 0u;
+  } else if (w.peak < cfg_.gate_ratio * ref) {
+    reject_pulse(w.peak);
+    return;
+  }
+  rej_run_ = 0u;
+  note_accepted_peak(w.peak);
+  if (held_n_ > 0u) {
+    hold(w); // behind accepted pulses still waiting for release: keep order
+    return;
+  }
+  last_ = accept_window(w, nullptr);
+}
 
+/* Appends a pulse to the hold queue; its close will be stored with it. */
+void MotorTiming::hold(const PulseWindow &w) noexcept {
+  if (held_n_ == kGateHoldMax) {
+    release_held(); // full (only possible when pulses outrun the chunks)
+  }
+  HeldPulse &h = held_[held_n_++];
+  h.w = w;
+  h.closed = false;
+  last_ = LastPulse::kHeld;
+}
+
+/* Accepts the oldest held pulse (already let through by the gate). */
+void MotorTiming::release_held() noexcept {
+  const HeldPulse h = held_[0];
+  for (std::size_t i = 1; i < held_n_; i++) {
+    held_[i - 1u] = held_[i];
+  }
+  held_n_--;
+  // A close that already came travels with the pulse (applied if it
+  // reaches the fit); otherwise, if it is the newest pulse, its close is
+  // still to come and goes where its fate says.
+  const LastPulse fate = accept_window(h.w, h.closed ? &h.close : nullptr);
+  if (!h.closed && held_n_ == 0u && last_ == LastPulse::kHeld) {
+    last_ = fate;
+  }
+}
+
+/*
+ * Step grid (gate on only). Interference that passes the amplitude gate
+ * (on the bench: bursts every 0.2 s from another device, a third of a
+ * drive pulse's height, some ~20 ms before a drive pulse) must not reach
+ * the fit: one stray pulse there turns the rate into nonsense. Watches step
+ * on whole multiples of 0.5 s (kAllowedStepS).
+ *
+ * Learning (grid_step_ == 0): pulses are timed by threshold and held as
+ * candidates (add_candidate), not yet in the fit. The anchor is the
+ * strongest candidate (a drive pulse: the gate's warm-up let only the
+ * strong ones through and interference is weaker). Slots lie a whole number
+ * of kGridUnitS from it, kGridCoarseTolS wide; each keeps its strongest
+ * candidate, so a weaker burst just before a drive pulse loses its slot to
+ * it. A slot counts once it is closed: signal time has passed it. When
+ * kGridLearnSlots closed slots lie on one allowed step (the one nearest the
+ * shortest slot spacing), the grid is fixed (try_learn): those slots'
+ * pulses enter the fit in order, then the later candidates are tested on
+ * the fixed grid. Nothing is lost: a 3-pulse record yields 3 pulses.
+ *
+ * Fixed: a pulse must lie a whole number (>= 1) of periods after the latest
+ * grid pulse, within kGridFineTolS; the period is refined as
+ * (latest - first) / steps. If none does for kGridLostSteps steps
+ * (kGridLostMinS at least) while pulses keep arriving, the grid is lost
+ * (the watch was swapped or moved) and take_relock() asks the owner for a
+ * new measurement.
+ */
+void MotorTiming::add_candidate(const GridCand &c) noexcept {
+  if (cand_n_ == kGridCandMax) {
+    std::size_t weakest = 0u;
+    for (std::size_t i = 1; i < cand_n_; i++) {
+      if (cand_[i].info.peak < cand_[weakest].info.peak) {
+        weakest = i;
+      }
+    }
+    for (std::size_t i = weakest + 1u; i < cand_n_; i++) {
+      cand_[i - 1u] = cand_[i];
+    }
+    cand_n_--;
+  }
+  cand_[cand_n_++] = c;
+}
+
+MotorTiming::LastPulse MotorTiming::try_learn(double now) noexcept {
+  if (cand_n_ == 0u) {
+    return LastPulse::kLearning;
+  }
+  const auto fs = static_cast<double>(fs_hz_);
+  std::size_t a = 0u;
+  for (std::size_t i = 1; i < cand_n_; i++) {
+    if (cand_[i].info.peak > cand_[a].info.peak) {
+      a = i;
+    }
+  }
+  const double t_a = cand_[a].info.t_samples;
+  const double unit = kGridUnitS * fs;
+  const double tol = kGridCoarseTolS * fs;
+  struct Slot {
+    int64_t k;
+    std::size_t i; // strongest candidate in it
+  };
+  std::array<Slot, kGridCandMax> slots{};
+  std::size_t ns = 0u;
+  for (std::size_t i = 0; i < cand_n_; i++) {
+    const double t = cand_[i].info.t_samples;
+    const double kk = std::round((t - t_a) / unit);
+    const double slot_t = t_a + kk * unit;
+    if (std::fabs(t - slot_t) > tol || slot_t + tol >= now) {
+      continue; // off the slots, or its slot may still get a stronger pulse
+    }
+    const auto k = static_cast<int64_t>(kk);
+    bool found = false;
+    for (std::size_t j = 0; j < ns; j++) {
+      if (slots[j].k == k) {
+        if (cand_[i].info.peak > cand_[slots[j].i].info.peak) {
+          slots[j].i = i;
+        }
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      slots[ns++] = Slot{k, i};
+    }
+  }
+  if (ns < kGridLearnSlots) {
+    return LastPulse::kLearning;
+  }
+  std::sort(slots.begin(), slots.begin() + static_cast<std::ptrdiff_t>(ns),
+            [](const Slot &x, const Slot &y) { return x.k < y.k; });
+  int64_t min_gap = 0;
+  for (std::size_t j = 1; j < ns; j++) {
+    const int64_t g = slots[j].k - slots[j - 1u].k;
+    min_gap = min_gap == 0 ? g : std::min(min_gap, g);
+  }
+  const double step_s =
+      snap_to_allowed(static_cast<double>(min_gap) * kGridUnitS);
+  const auto per = static_cast<int64_t>(std::llround(step_s / kGridUnitS));
+  std::size_t on = 0u;
+  for (std::size_t j = 0; j < ns; j++) {
+    on += (slots[j].k % per == 0) ? 1u : 0u;
+  }
+  if (on < kGridLearnSlots) {
+    return LastPulse::kLearning;
+  }
+  // Fixed: commit the slots on the step, in time order.
+  LastPulse newest_fate = LastPulse::kRejected;
+  const std::size_t newest = cand_n_ - 1u;
+  std::size_t committed = 0u;
+  grid_step_ = step_s * fs;
+  grid_n_ = 0u;
+  int64_t k_first = 0;
+  std::size_t last_i = 0u;
+  for (std::size_t j = 0; j < ns; j++) {
+    if (slots[j].k % per != 0) {
+      continue;
+    }
+    const GridCand &c = cand_[slots[j].i];
+    if (grid_n_ == 0u) {
+      grid_first_t_ = c.info.t_samples;
+      k_first = slots[j].k;
+    }
+    grid_last_t_ = c.info.t_samples;
+    grid_k_ = static_cast<double>((slots[j].k - k_first) / per);
+    grid_n_++;
+    last_i = slots[j].i;
+    commit(c);
+    committed++;
+    if (slots[j].i == newest) {
+      newest_fate = LastPulse::kAccepted;
+    }
+  }
+  // Later candidates (in slots still open): the fixed-grid test.
+  for (std::size_t i = last_i + 1u; i < cand_n_; i++) {
+    if (on_grid(cand_[i].info.t_samples)) {
+      commit(cand_[i]);
+      committed++;
+      if (i == newest) {
+        newest_fate = LastPulse::kAccepted;
+      }
+    }
+  }
+  const std::size_t dropped = cand_n_ - committed;
+  gated_ += static_cast<uint32_t>(dropped);
+  off_grid_ += static_cast<uint32_t>(dropped);
+  cand_n_ = 0u;
+  return newest_fate;
+}
+
+bool MotorTiming::on_grid(double t) noexcept {
+  const auto fs = static_cast<double>(fs_hz_);
+  const double dt = t - grid_last_t_;
+  const double period =
+      grid_k_ > 0.0 ? (grid_last_t_ - grid_first_t_) / grid_k_ : grid_step_;
+  const double k = std::round(dt / period);
+  if (k < 1.0 || std::fabs(dt - k * period) > kGridFineTolS * fs) {
+    if (dt > std::max(kGridLostSteps * grid_step_, kGridLostMinS * fs)) {
+      relock_ = true;
+    }
+    return false;
+  }
+  grid_k_ += k;
+  grid_last_t_ = t;
+  grid_n_++;
+  return true;
+}
+
+/* The largest held peak is the reference. Dropped pulses leave the queue
+ * now; the kept ones stay, in order, and are released one per chunk. If the
+ * latest held pulse is dropped while its group is still open, its close is
+ * ignored. */
+void MotorTiming::finish_gate_warmup() noexcept {
+  float ref = 0.f;
+  for (std::size_t i = 0; i < held_n_; i++) {
+    ref = std::max(ref, held_[i].w.peak);
+  }
+  gate_ready_ = true;
+  if (cfg_.lobe == LobeSelect::kAuto) {
+    // Median second/first lobe ratio of the held pulses that pass the gate.
+    std::array<float, kGateHoldMax> r{};
+    std::size_t n = 0u;
+    for (std::size_t i = 0; i < held_n_; i++) {
+      const PulseWindow &w = held_[i].w;
+      if (w.peak >= cfg_.gate_ratio * ref && w.lobe1_peak > 0.f) {
+        r[n++] = w.peak2 / w.lobe1_peak;
+      }
+    }
+    if (n > 0u) {
+      std::sort(r.begin(), r.begin() + static_cast<std::ptrdiff_t>(n));
+      const float med = (n % 2u) != 0u ? r[n / 2u]
+                                       : 0.5f * (r[n / 2u - 1u] + r[n / 2u]);
+      use_second_ = med >= kSecondLobeRatio;
+    }
+  }
+  const bool latest_open = held_n_ > 0u && !held_[held_n_ - 1u].closed &&
+                           last_ == LastPulse::kHeld;
+  std::size_t kept = 0u;
+  bool latest_kept = false;
+  for (std::size_t i = 0; i < held_n_; i++) {
+    const HeldPulse h = held_[i];
+    const bool keep = h.w.peak >= cfg_.gate_ratio * ref;
+    if (keep) {
+      note_accepted_peak(h.w.peak);
+      held_[kept++] = h;
+    } else {
+      reject_pulse(h.w.peak);
+    }
+    latest_kept = keep;
+  }
+  held_n_ = kept;
+  rej_run_ = 0u;
+  if (latest_open) {
+    last_ = latest_kept ? LastPulse::kHeld : LastPulse::kRejected;
+  } else {
+    last_ = LastPulse::kNone;
+  }
+}
+
+void MotorTiming::reject_pulse(float peak) noexcept {
+  gated_++;
+  rej_peaks_[rej_run_ % kGateResetRejects] = peak;
+  rej_run_++;
+  last_ = LastPulse::kRejected;
+  if (rej_run_ >= kGateResetRejects) {
+    // The signal itself got weaker: take the dropped peaks as reference.
+    ref_peaks_ = rej_peaks_;
+    ref_n_ = kGateResetRejects;
+    ref_head_ = 0u;
+    rej_run_ = 0u;
+  }
+}
+
+/* Median of up to kGateRefPulses floats (insertion sort on a copy). */
+float MotorTiming::gate_reference() const noexcept {
+  if (ref_n_ == 0u) {
+    return 0.f;
+  }
+  std::array<float, kGateRefPulses> v{};
+  for (std::size_t i = 0; i < ref_n_; i++) {
+    v[i] = ref_peaks_[i];
+  }
+  std::sort(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(ref_n_));
+  return (ref_n_ % 2u) != 0u ? v[ref_n_ / 2u]
+                             : 0.5f * (v[ref_n_ / 2u - 1u] + v[ref_n_ / 2u]);
+}
+
+void MotorTiming::note_accepted_peak(float peak) noexcept {
+  ref_peaks_[ref_head_] = peak;
+  ref_head_ = (ref_head_ + 1u) % kGateRefPulses;
+  ref_n_ = std::min(ref_n_ + 1u, kGateRefPulses);
+}
+
+MotorTiming::LastPulse
+MotorTiming::accept_window(const PulseWindow &w_in,
+                           const PulseDetector::Event *close) noexcept {
+  // Lobe selection: time the second lobe instead of the reference peak.
+  PulseWindow sw;
+  const PulseWindow *wp = &w_in;
+  if (use_second_ && w_in.peak2 > 0.f) {
+    sw = w_in;
+    sw.i_peak = w_in.i_peak2;
+    sw.peak = w_in.peak2;
+    const float v = sw.y[static_cast<std::size_t>(sw.i_peak - sw.start)];
+    sw.polarity = static_cast<int8_t>(v > 0.f ? 1 : -1);
+    wp = &sw;
+  }
+  const PulseWindow &w = *wp;
+  GridCand c{};
+  c.info.i_first = w.i_first;
+  c.info.i_peak = w.i_peak;
+  c.info.peak = w_in.peak; // detection strength (SNR, hints), whatever is timed
+  c.info.polarity = w.polarity;
+  c.info.t_samples = threshold_timestamp(w);
+  if (close != nullptr) {
+    c.closed = true;
+    c.close = *close;
+  }
   if (cfg_.method == TimestampMethod::kXcorr) {
     const PulseGeometry &g = det_.geometry();
-    std::array<float, XcorrTimestamper::kSegCap> seg{};
     const auto off = static_cast<std::size_t>(w.i_peak - g.pre - w.start);
     const auto pol = static_cast<float>(w.polarity);
     for (std::size_t j = 0; j < g.pre + g.post; j++) {
-      seg[j] = pol * w.y[off + j];
+      c.seg[j] = pol * w.y[off + j];
     }
-    const auto seg_start = static_cast<double>(w.i_peak - g.pre);
+    c.seg_start = static_cast<double>(w.i_peak - g.pre);
+  }
+  if (cfg_.gate_ratio > 0.f) {
+    if (grid_step_ <= 0.0) {
+      add_candidate(c);
+      return try_learn(c.info.t_samples);
+    }
+    if (!on_grid(c.info.t_samples)) {
+      gated_++;
+      off_grid_++;
+      return LastPulse::kRejected;
+    }
+  }
+  commit(c);
+  return LastPulse::kAccepted;
+}
+
+void MotorTiming::commit(const GridCand &c) noexcept {
+  PulseInfo info = c.info;
+  info.sequence = pulses_;
+  if (cfg_.method == TimestampMethod::kXcorr) {
     if (!xcorr_.fixed()) {
       // Still building the template: every pending pulse is re-timed. They
       // are the first pulses since reset, so their store index is their
       // sequence number.
-      fit_.push(seg_start, w.polarity);
-      const std::size_t m = xcorr_.add_template_pulse(seg.data(), seg_start);
+      fit_.push(c.seg_start, info.polarity);
+      const std::size_t m = xcorr_.add_template_pulse(c.seg.data(), c.seg_start);
       for (std::size_t i = 0; i < m; i++) {
         const double t = xcorr_.pending_timestamp(i);
         fit_.set_time(i, t);
@@ -1408,18 +2070,51 @@ void MotorTiming::on_window(const PulseWindow &w) noexcept {
       }
       info.t_samples = xcorr_.pending_timestamp(m - 1u);
     } else {
-      info.t_samples = xcorr_.timestamp(seg.data(), seg_start);
-      fit_.push(info.t_samples, w.polarity);
+      info.t_samples = xcorr_.timestamp(c.seg.data(), c.seg_start);
+      fit_.push(info.t_samples, info.polarity);
     }
   } else {
-    fit_.push(info.t_samples, w.polarity);
+    fit_.push(info.t_samples, info.polarity);
   }
   recent_[pulses_ % kRecentPulses] = info;
   pulses_++;
+  if (c.closed) {
+    apply_close(c.close);
+  }
 }
 
-/* A close always refers to the most recent pulse: groups never overlap. */
+/* A close always refers to the most recent detected pulse: groups never
+ * overlap. With the gate it may be held (kept for the warm-up's end) or
+ * dropped (ignored). */
 void MotorTiming::on_group_closed(const PulseDetector::Event &ev) noexcept {
+  if (!(cfg_.gate_ratio > 0.f)) {
+    apply_close(ev); // gate off: exactly the reference behaviour
+    return;
+  }
+  switch (last_) {
+  case LastPulse::kHeld:
+    if (held_n_ > 0u) {
+      held_[held_n_ - 1u].closed = true;
+      held_[held_n_ - 1u].close = ev;
+    }
+    break;
+  case LastPulse::kAccepted:
+    apply_close(ev);
+    break;
+  case LastPulse::kLearning:
+    if (cand_n_ > 0u) {
+      cand_[cand_n_ - 1u].closed = true;
+      cand_[cand_n_ - 1u].close = ev;
+    }
+    break;
+  case LastPulse::kRejected:
+  case LastPulse::kNone:
+    break;
+  }
+  last_ = LastPulse::kNone;
+}
+
+void MotorTiming::apply_close(const PulseDetector::Event &ev) noexcept {
   extras_ += ev.extras;
   if (ev.clipped) {
     clipped_pulses_++;

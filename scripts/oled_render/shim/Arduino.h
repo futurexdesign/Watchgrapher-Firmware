@@ -33,6 +33,7 @@ using byte = std::uint8_t;
 std::uint32_t millis();
 /** Advances the simulated clock by {@code ms}. */
 void delay(std::uint32_t ms);
+inline void yield() {}
 
 #ifndef _swap_int16_t
 #define _swap_int16_t(a, b)                                                    \

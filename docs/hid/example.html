@@ -211,6 +211,11 @@
     .q-rate .unit { color: var(--muted); font-size: 0.95rem; font-weight: 500; }
     .q-rate.uncal { color: var(--accent2); }
     .q-sub { color: var(--muted); font-size: 0.75rem; }
+    .q-progress { display: flex; align-items: center; gap: 0.6rem; margin: 0.45rem 0 0.1rem; font-size: 0.8rem; color: var(--muted); }
+    .q-bar { flex: 0 0 9rem; height: 0.4rem; border: 1px solid rgba(42,51,64,0.9); border-radius: 0.2rem; overflow: hidden; }
+    .q-bar > div { height: 100%; width: 0; background: var(--ok); opacity: 0.7; transition: width 0.4s linear; }
+    .kv .sect { color: var(--muted); font-size: 0.7rem; text-transform: uppercase; letter-spacing: 0.06em; border-bottom: none; padding-top: 0.5rem; }
+    tr.prev-run td { opacity: 0.45; }
     .badge {
       font-size: 0.68rem; text-transform: uppercase; letter-spacing: 0.06em; font-weight: 600;
       padding: 0.15rem 0.5rem; border-radius: 999px; border: 1px solid var(--border); color: var(--muted);
@@ -333,6 +338,12 @@
             <option value="0">until 2 events</option>
             <option value="custom">custom…</option>
           </select></label>
+        <label class="q-motor" title="What happens when the gate is reached">run
+          <select id="qRun" disabled>
+            <option value="repeat">repeat (free-running)</option>
+            <option value="continuous">continuous (never stop)</option>
+            <option value="single">single (freeze)</option>
+          </select></label>
         <label class="q-motor hidden" id="qGateCustomWrap">custom gate (s, 3..960)
           <input type="number" id="qGateCustom" min="3" max="960" step="1" value="120" disabled /></label>
         <label class="q-fork">fork frequency
@@ -364,6 +375,10 @@
           <span class="badge" id="qBadge">idle</span>
         </div>
         <div class="q-sub" id="qRateLabel">+ = gaining · − = losing</div>
+        <div class="q-progress q-motor hidden" id="qProgressWrap">
+          <div class="q-bar"><div id="qProgressBar"></div></div>
+          <span id="qProgress"></span>
+        </div>
         <p class="hint bad hidden" id="qUncal"><strong>UNCALIBRATED</strong>: the board clock has no timebase
           correction, so rates can be off by up to ±1.7 s/d (±20 ppm). Calibrate in the
           <a href="#timebasePanel">Timebase calibration</a> panel.</p>
@@ -1209,8 +1224,10 @@ function fmt(n, d = 4) {
 }
 
 function fillKv(el, rows) {
-  el.innerHTML = rows.map(([k, v, cls]) =>
-    `<div><span>${k}</span><span class="${cls || ''}">${v}</span></div>`).join('');
+  /* A row ['§', title] is a section heading. */
+  el.innerHTML = rows.map(([k, v, cls]) => (k === '§'
+    ? `<div class="sect"><span>${v}</span></div>`
+    : `<div><span>${k}</span><span class="${cls || ''}">${v}</span></div>`)).join('');
 }
 
 function renderMetrics(m) {
@@ -1825,7 +1842,7 @@ document.getElementById('btnGetTbLog').onclick = async () => {
 
 /* ---------------- Quartz timing ----------------
  * Settings live in getState.quartz and are written with patchState
- * ({ quartz: { mode, gateS, forkHz, tsMethod, kSigma } }); the measurement
+ * ({ quartz: { mode, gateS, forkHz, tsMethod, kSigma, runMode } }); the measurement
  * comes from getQuartz / the `quartz` notify, the pulse list from
  * getQuartzPulses / the `quartzPulse` notify. See HID_CONTROL_PLANE.md §5.3,
  * §8.5, §8.6 and docs/handoff/FIRMWARE_HANDOFF.md §5 / §8.
@@ -1859,6 +1876,7 @@ const Q_STATE_CLS = {
 
 let quartz = null;     // last DspQuartz
 let qPulses = [];      // recent DspQuartzPulse of measurement qMeasId, newest first
+let qPrevPulses = [];  // the previous measurement's rows, shown until a new pulse
 let qMeasId = null;    // measurementId the pulse list belongs to
 let qPollTimer = null;
 
@@ -1886,7 +1904,7 @@ function quartzSupported() {
  */
 function setQuartzControls() {
   const on = !!client && quartzSupported();
-  for (const id of ['qMode', 'qGate', 'qGateCustom', 'qForkHz', 'qTs', 'qKSigma', 'btnQRestart']) {
+  for (const id of ['qMode', 'qGate', 'qRun', 'qGateCustom', 'qForkHz', 'qTs', 'qKSigma', 'btnQRestart']) {
     document.getElementById(id).disabled = !on;
   }
   document.querySelectorAll('#qLongerGate [data-gate]').forEach((b) => { b.disabled = !on; });
@@ -1944,6 +1962,7 @@ function renderQuartzSettings(qs) {
   if (fork != null) setIfIdle('qForkHz', String(fork));
   setIfIdle('qTs', qs.tsMethod);
   setIfIdle('qKSigma', String(qs.kSigma));
+  setIfIdle('qRun', qs.runMode || 'single');
   applyQuartzMode(qs.mode);
 }
 
@@ -1960,7 +1979,14 @@ async function patchQuartz(q) {
 
 /**
  * Shows a DspQuartz snapshot: headline, state badge, calibration warning,
- * §5 status, §8 hints and the mode details.
+ * §5 status, §8 hints, gate progress and the mode details.
+ *
+ * Motor mode in `repeat` (the default run mode) is shown like the OLED: once
+ * a measurement has completed (`headline === 'last'`), the headline, its
+ * label, the status and the badge describe that last complete result and
+ * stay steady; the running measurement only moves the progress line and the
+ * "current run" details. Before the first result (and in `single` /
+ * `continuous`) everything follows the running measurement.
  * @param {object} q DspQuartz.
  */
 function renderQuartz(q) {
@@ -1969,29 +1995,48 @@ function renderQuartz(q) {
   if (useQuartzMeasurement(q.measurementId) && !qPulses.length) renderQuartzPulses();
   applyQuartzMode(q.mode);
   setIfIdle('qMode', q.mode);
+  if (q.runMode) setIfIdle('qRun', q.runMode);
 
   const m = q.motor, l = q.lcd, f = q.fork;
-  const inh = m ? (Q_INHIBITION[m.inhibition] || Q_INHIBITION.none) : null;
+  const last = m && q.headline === 'last' && q.last ? q.last : null;
+  /* The result the headline describes: the last complete one, or the running one. */
+  const shownInhib = last ? last.inhibition : m?.inhibition;
+  const inh = m ? (Q_INHIBITION[shownInhib] || Q_INHIBITION.none) : null;
   const rateEl = document.getElementById('qRate');
   rateEl.innerHTML = `${q.rateValid ? fmtRate(q.rateSDay) : '—'} <span class="unit">s/d</span>`;
   rateEl.classList.toggle('uncal', q.rateValid && !q.calibrated);
 
   const badge = document.getElementById('qBadge');
-  badge.textContent = q.state;
-  badge.className = `badge ${Q_STATE_CLS[q.state] || ''}`.trim();
+  if (last) {
+    badge.textContent = `result ${q.completedRuns}`;
+    badge.className = 'badge good';
+  } else {
+    badge.textContent = q.state;
+    badge.className = `badge ${Q_STATE_CLS[q.state] || ''}`.trim();
+  }
 
   const what = q.mode === 'motor' ? (inh?.label || 'rate')
     : q.mode === 'lcd' ? 'LCD rate (oscillator)' : q.mode === 'fork' ? 'fork rate' : 'quartz idle';
+  const lastNote = last
+    ? ` · ${fmt(last.elapsedS, 1)} s, ${last.pulses} pulses` +
+      (last.inhibitionPeriodS ? `, inhibition every ${fmt(last.inhibitionPeriodS, 0)} s` : '')
+    : '';
   document.getElementById('qRateLabel').textContent =
-    `${what} · + = gaining, − = losing${q.calibrated ? ` · calibrated (${q.calSource}, ${fmt(q.calPpm, 3)} ppm)` : ''}`;
+    `${what}${lastNote} · + = gaining, − = losing` +
+    `${q.calibrated ? ` · calibrated (${q.calSource}, ${fmt(q.calPpm, 3)} ppm)` : ''}`;
   document.getElementById('qUncal').classList.toggle('hidden', q.mode === 'mechanical' || q.calibrated);
 
   const status = document.getElementById('qStatus');
   status.textContent = m ? inh.msg : '';
   status.className = `q-status ${m ? inh.cls : ''}`.trim();
-  document.getElementById('qLongerGate').classList.toggle('hidden', !(m && m.valid && inh.longerGate));
-  document.getElementById('qReason').textContent = (q.reason ? `${q.state}: ${q.reason}` : '') +
-    (m?.rebuilding ? `${q.reason ? ' · ' : ''}refitting… (rates are the last good result)` : '');
+  const valid = last ? last.rateValid : m?.valid;
+  document.getElementById('qLongerGate').classList.toggle('hidden', !(m && valid && inh.longerGate));
+  /* The running measurement's reason only matters before there is a result. */
+  document.getElementById('qReason').textContent = last ? ''
+    : (q.reason ? `${q.state}: ${q.reason}` : '') +
+      (m?.rebuilding ? `${q.reason ? ' · ' : ''}refitting… (rates are the last good result)` : '');
+
+  renderQuartzProgress(q);
 
   const hints = [];
   if (m?.hintClipped) {
@@ -2015,6 +2060,40 @@ function renderQuartz(q) {
 }
 
 /**
+ * The motor gate progress line: how far the running measurement is towards
+ * its gate (time gate, or the second inhibition event), and what happens
+ * there (the next result in `repeat`).
+ * @param {object} q DspQuartz.
+ */
+function renderQuartzProgress(q) {
+  const wrap = document.getElementById('qProgressWrap');
+  const m = q.motor;
+  if (q.mode !== 'motor' || !m) { wrap.classList.add('hidden'); return; }
+  wrap.classList.remove('hidden');
+  const run = q.runMode || 'single';
+  let frac = 0, text;
+  if (run === 'continuous') {
+    frac = 1;
+    text = `continuous · ${fmt(q.elapsedS, 1)} s, ${m.pulses} pulses`;
+  } else if (q.state === 'done') {
+    frac = 1;
+    text = 'done (single): restart for a new measurement';
+  } else {
+    const head = run === 'repeat' ? 'next result' : 'gate';
+    if (q.gateS > 0) {
+      frac = Math.min(1, q.elapsedS / q.gateS);
+      text = `${head}: ${fmt(q.elapsedS, 1)} / ${fmt(q.gateS, 0)} s · ${m.pulses} pulses`;
+    } else {
+      frac = Math.min(1, m.events / 2);
+      text = `${head}: after 2 inhibition events (seen ${m.events}) · ` +
+        `${fmt(q.elapsedS, 1)} s, ${m.pulses} pulses`;
+    }
+  }
+  document.getElementById('qProgressBar').style.width = `${(frac * 100).toFixed(0)}%`;
+  document.getElementById('qProgress').textContent = text;
+}
+
+/**
  * Fills the detail key/value grid for the active mode.
  * @param {object} q DspQuartz.
  */
@@ -2030,7 +2109,20 @@ function renderQuartzDetails(q) {
     title = 'motor (stepper)';
     /* Board-clock value next to a calibrated one (identical when uncalibrated). */
     const uncal = (raw) => (q.calibrated ? ` (uncal ${fmtRate(raw)})` : '');
-    rows = [
+    const last = q.last;
+    if (last) {
+      rows.push(
+        ['§', `last result (${q.completedRuns} completed)`],
+        ['rate with inhibition', last.rateValid ? `${fmtRate(last.rateSDay)} s/d` : '—'],
+        ['rate without (raw)', last.rateValid ? `${fmtRate(last.rateWithoutSDay)} s/d` : '—'],
+        ['inhibition', `${last.inhibition}${last.inhibitionPeriodS ? ` · every ${fmt(last.inhibitionPeriodS, 0)} s` : ''}`,
+          (Q_INHIBITION[last.inhibition] || {}).cls],
+        ['length / pulses', `${fmt(last.elapsedS, 1)} s / ${last.pulses}`],
+        ['ended', last.reason || '—'],
+        ['§', 'current run (provisional)'],
+      );
+    }
+    rows = rows.concat([
       ['rate with inhibition', m.valid ? `${fmtRate(m.rateWithSDay)} s/d${uncal(m.rateWithUncalSDay)}` : '—'],
       ['rate without (raw)', m.valid ? `${fmtRate(m.rateWithoutSDay)} s/d${uncal(m.rateWithoutUncalSDay)}` : '—'],
       ['inhibition status', m.inhibition, (Q_INHIBITION[m.inhibition] || {}).cls],
@@ -2046,10 +2138,11 @@ function renderQuartzDetails(q) {
       ['polarity offset', `${fmt(m.polarityOffsetUs, 2)} µs`],
       ['peak SNR', fmt(m.peakSnr, 1), m.hintWeakSignal ? 'warn' : m.peakSnr ? 'good' : ''],
       ['noise σ / threshold', `${fmt(m.noiseSigma, 0)} / ${fmt(m.threshold, 0)} codes`],
-      ['extra pulses', fmt(m.extraPulses, 0), m.extraPulses ? 'warn' : ''],
+      ['extra / gated pulses', `${fmt(m.extraPulses, 0)} / ${fmt(m.gatedPulses ?? 0, 0)}`, m.extraPulses ? 'warn' : ''],
+      ['timed lobe', m.secondLobe ? 'second' : 'first (reference)'],
       ['clipped (pulses)', m.clipped ? `yes (${m.clippedPulses})` : 'no', m.clipped ? 'bad' : 'good'],
-      ['gate / ts / kSigma', `${q.gateS ? `${q.gateS} s` : 'until 2 events'} / ${q.tsMethod} / ${q.kSigma}`],
-    ];
+      ['gate / run / ts / kSigma', `${q.gateS ? `${q.gateS} s` : 'until 2 events'} / ${q.runMode || 'single'} / ${q.tsMethod} / ${q.kSigma}`],
+    ]);
   } else if (l) {
     title = 'LCD';
     rows = [
@@ -2090,6 +2183,9 @@ function useQuartzMeasurement(id) {
   if (id == null || id === qMeasId) return true;
   if (qMeasId != null && ((id - qMeasId) >>> 0) >= 0x80000000) return false;
   qMeasId = id;
+  /* Keep the finished measurement's rows on screen until the new one has a
+   * pulse (repeat restarts every gate; the table must not blank each time). */
+  if (qPulses.length) qPrevPulses = qPulses;
   qPulses = [];
   return true;
 }
@@ -2115,13 +2211,15 @@ function mergeQuartzPulses(list) {
 /** Renders the recent-pulse table (Δt = time since the previous listed pulse). */
 function renderQuartzPulses() {
   const body = document.getElementById('qPulsesBody');
-  body.innerHTML = qPulses.length
-    ? qPulses.map((p, i) => {
-      const prev = qPulses[i + 1];
+  const rows = qPulses.length ? qPulses : qPrevPulses;
+  const cls = qPulses.length ? '' : ' class="prev-run"';
+  body.innerHTML = rows.length
+    ? rows.map((p, i) => {
+      const prev = rows[i + 1];
       const dt = prev && prev.sequence === p.sequence - 1 ? (p.tS - prev.tS).toFixed(6) : '—';
       const flags = [p.clipped ? 'clip' : '', p.extras ? `+${p.extras}` : '', p.closed ? '' : 'open']
         .filter(Boolean).join(' ');
-      return `<tr><td>${p.sequence}</td><td>${p.tS.toFixed(6)}</td><td>${dt}</td>` +
+      return `<tr${cls}><td>${p.sequence}</td><td>${p.tS.toFixed(6)}</td><td>${dt}</td>` +
         `<td>${p.polarity > 0 ? '+' : '−'}</td><td>${fmt(p.snr, 1)}</td>` +
         `<td class="${p.clipped || p.extras ? 'bad' : ''}">${flags}</td></tr>`;
     }).join('')
@@ -2169,6 +2267,7 @@ document.getElementById('qGateCustom').onchange = (ev) => {
 };
 document.getElementById('qForkHz').onchange = (ev) => patchQuartz({ forkHz: Number(ev.target.value) });
 document.getElementById('qTs').onchange = (ev) => patchQuartz({ tsMethod: ev.target.value });
+document.getElementById('qRun').onchange = (ev) => patchQuartz({ runMode: ev.target.value });
 document.getElementById('qKSigma').onchange = (ev) => {
   const v = Number(ev.target.value);
   if (!Number.isFinite(v) || v < 4 || v > 20) { log('kSigma must be 4..20'); return; }

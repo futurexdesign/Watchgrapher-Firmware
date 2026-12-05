@@ -40,10 +40,10 @@ MD1/MD0 select master or slave mode and the SCKI ratio (TI SLES177). With 12.288
 
 FMT = L selects I²S, which the PIO program expects. Check the module silkscreen too, since many modules have their own pull resistors on these pins.
 
-The intended straps are MD1=H, MD0=H (48 kHz). The bench module measured about 24 k frames/s, which is consistent with 512×fs. The firmware no longer depends on which is true. About 1 s after capture starts, it measures the frame rate from DMA block timestamps, snaps it to one of the ratios above, and sets both the DSP analysis rate and the USB sample repeat to match. Until a rate is confirmed, or if it matches no supported ratio, `beat_rate` refuses to lock, so no rate, beat error or amplitude is ever computed against a guessed clock. Check the result with the CLI `status` command:
+The board is strapped MD1=H, MD0=H (48 kHz). The bench board once measured about 24 k frames/s; that was the PIO dropping every other frame (fixed 2026-12-03, see `scripts/pcm1808_i2s.pio.in` and `tests/test_pcm1808_pio.py`), not the straps. The firmware does not depend on the straps. About 1 s after capture starts, it measures the frame rate from DMA block timestamps, snaps it to one of the ratios above, and sets both the DSP analysis rate and the USB sample repeat to match. Until a rate is confirmed, or if it matches no supported ratio, `beat_rate` refuses to lock, so no rate, beat error or amplitude is ever computed against a guessed clock. Check the result with the CLI `status` command:
 
 ```
-CLI: pcm1808 rate=ok measured_hz=24000.012 mclk_ratio=512 upsample=2 dsp_hz=24000 timebase=ok
+CLI: pcm1808 rate=ok measured_hz=48000.192 mclk_ratio=256 upsample=1 dsp_hz=48000 timebase=ok
 ```
 
 The measurement counts frames as the PIO delivers them. If it reports 24 kHz while a scope shows LRCK at 48 kHz, the PIO is dropping frames: that is a capture bug, not a strap setting.
@@ -76,7 +76,7 @@ SCKI and the timer both come from the same crystal, so the measurement identifie
 | 5 V analog | VSYS/5V as appropriate | Verify module regulator scheme |
 | GND | GND | Common ground |
 
-**Channels.** Both I²S slots are decoded. LEFT carries the inductive pickup and is the only channel the USB microphone and the mechanical DSP graph use; RIGHT carries the capacitive (LCD) pickup and is read only by the quartz engine (`pcm1808_raw_left/right_peak_abs` in the diagnostics). See [QUARTZ_TIMING.md](QUARTZ_TIMING.md).
+**Channels.** Both I²S slots are decoded. LEFT comes from an analog MUX (select on GP22, `PICKUP_MUX_GPIO`, Pico 2 / Pico 2 W): LOW = mechanical pickup, HIGH = inductive coil. The MUX follows the measurement mode (`pickup_mux.h`): `motor` and `fork` select the coil, and `mechanical` and `lcd` select the mechanical pickup, which is also the boot state. LEFT is the only channel the USB microphone and the mechanical DSP graph use; RIGHT carries the capacitive (LCD) pickup and is read only by the quartz engine (`pcm1808_raw_left/right_peak_abs` in the diagnostics). See [QUARTZ_TIMING.md](QUARTZ_TIMING.md).
 
 **GPS PPS (optional).** `pico2_pcm1808` also builds with `-DPPS_GPIO=3`: a GPS 1 PPS output goes to GP3, which is free on the Pico 2 harness above. On `kiwi_pcm1808` GP3 is LRCK, so that env has no PPS input unless you choose another pin. The NMEA input (`-DGPS_UART_RX`) is off in every env. See [TIMEBASE_CALIBRATION.md](TIMEBASE_CALIBRATION.md).
 
