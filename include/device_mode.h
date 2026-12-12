@@ -24,6 +24,7 @@
 #pragma once
 
 #include "audio_source.h"
+#include "pickup_mux.h"
 #include "timebase_log.h"
 
 #include <stdbool.h>
@@ -71,6 +72,10 @@ typedef struct {
   stream_state_t stream_state;
   /** Flash holds the current mode. */
   bool saved;
+  /** What the USB audio stream carries in USB_MIC mode (RAM only). */
+  usb_source_t usb_source;
+  /** Sources this board can stream, {@code 1u << usb_source_t}. */
+  uint32_t usb_sources;
 } device_status_t;
 
 /** Default timebase-log delta threshold (ppm). */

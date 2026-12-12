@@ -863,20 +863,24 @@ void draw_audio_meter(const char *label, int16_t y, const AudioMeter &meter) {
   }
 }
 
-/** Draws the USB microphone title and levels below either header. */
-void draw_usb_audio() {
+/** Draws the USB microphone title, levels and streamed pickup below either
+ *  header. */
+void draw_usb_audio(usb_source_t src) {
   draw_centred("USB AUDIO", 2, 23);
   draw_audio_meter("IN", 46, g_meter_in);
   draw_audio_meter("OUT", 75, g_meter_out);
   draw_centred("RMS / PEAK dBFS", 1, 103);
-  draw_centred("timing on host", 1, 117);
+  draw_centred(src == USB_SOURCE_MOTOR ? "MOTOR coil -> host"
+               : src == USB_SOURCE_LCD ? "LCD pickup -> host"
+                                       : "timing on host",
+               1, 117);
 }
 
 /** Quartz frame: header, then the layout of the active mode. */
 void draw_quartz(const ui_snapshot_t &s) {
   draw_quartz_header(s);
   if (!s.standalone) {
-    draw_usb_audio();
+    draw_usb_audio(s.usb_source);
   } else if (s.quartz.mode == DSP_QUARTZ_MODE_MOTOR) {
     draw_motor(s);
   } else {
@@ -904,7 +908,7 @@ void render(const ui_snapshot_t &s, bool have) {
   } else {
     draw_header(s, have, locked);
     if (have && !s.standalone) {
-      draw_usb_audio();
+      draw_usb_audio(s.usb_source);
     } else {
       draw_rate(s, locked);
       draw_amp_be(s, locked);

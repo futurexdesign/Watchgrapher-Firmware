@@ -19,6 +19,7 @@
 
 #include "dsp_graph.h"
 #include "flash_store.h"
+#include "pickup_mux.h"
 #include "usb_audio.h"
 
 #include <cstddef>
@@ -142,6 +143,7 @@ void device_mode_init(void) {
     g_have_saved = false;
   }
   dsp_graph_set_analysis(g_settings.mode == DEVICE_MODE_STANDALONE);
+  pickup_mux_reroute(); /* USB_MIC: the USB audio source picks the input */
 }
 
 void device_boot_run(void) {
@@ -168,6 +170,7 @@ device_mode_set_result_t device_mode_set(device_mode_t mode) {
     return res;
   }
   dsp_graph_set_analysis(mode == DEVICE_MODE_STANDALONE);
+  pickup_mux_reroute();
   if (mode == DEVICE_MODE_STANDALONE) {
     (void)device_run_start();
   } else {
@@ -196,6 +199,8 @@ void device_status_get(device_status_t *out) {
   out->usb_streaming = usb_audio_streaming();
   out->stream_state = audio_source_state();
   out->saved = g_have_saved && g_saved_mode == g_settings.mode;
+  out->usb_source = pickup_usb_source();
+  out->usb_sources = pickup_usb_sources();
 }
 
 const char *device_mode_name(device_mode_t mode) {

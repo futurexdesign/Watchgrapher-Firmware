@@ -43,6 +43,8 @@ OUT                         -14 / -2
             timing on host                    ← size 1
 ```
 
+  The bottom line names the USB audio source when it is not the mechanical pickup: `MOTOR coil -> host` (the quartz motor coil) or `LCD pickup -> host` (the capacitive LCD pickup). Choose it with `setUsbSource` ([HID_CONTROL_PLANE.md §5.5.1](HID_CONTROL_PLANE.md)), the CLI `device source`, or the USB audio source select in the web app.
+
   The meters show the same input and output DSP levels as the web app. The filled portion is RMS and the vertical marker is peak, on a −90 to 0 dBFS scale. Both meters clear when capture stops. The same section replaces the quartz readouts in USB mode; the quartz header (mode tag, `UNCAL`, badges) stays. In USB mode the host does the timing and the device still detects ticks and tracks beat-rate lock for the mechanical header. The rate and beat-error fit, amplitude, the beat records and the quartz engine are off (`getBeat.analysis` and `getQuartz.analysis` read `"off"`; see [HID_CONTROL_PLANE.md §5.4](HID_CONTROL_PLANE.md)). The trend history keeps its samples when switching back to standalone. Screens: `usb_01_locked`, `usb_02_listening`, `usb_03_quartz_motor`.
 
   ![USB Audio screen with input and output meters](images/oled/usb_01_locked.png)

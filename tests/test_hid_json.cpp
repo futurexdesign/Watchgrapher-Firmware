@@ -490,13 +490,28 @@ void test_device_status() {
   s.usb_streaming = false;
   s.stream_state = STREAM_STATE_USB_CONFIGURED_IDLE;
   s.saved = true;
+  s.usb_source = USB_SOURCE_MECHANICAL;
+  s.usb_sources = 1u << USB_SOURCE_MECHANICAL;
   char buf[256];
   int n = hid_json::encode_device_status(buf, sizeof(buf), 0, s);
   check(n > 0 && is_json(buf), "device status json");
   check(std::strcmp(buf, "{\"mode\":\"standalone\",\"running\":true,"
                          "\"runRequested\":true,\"usbStreaming\":false,"
-                         "\"streamState\":\"idle\",\"saved\":true}") == 0,
+                         "\"streamState\":\"idle\",\"saved\":true,"
+                         "\"usbSource\":\"mechanical\","
+                         "\"usbSources\":[\"mechanical\"]}") == 0,
         "device status fields");
+  s.usb_source = USB_SOURCE_LCD;
+  s.usb_sources = (1u << USB_SOURCE_MECHANICAL) | (1u << USB_SOURCE_MOTOR) |
+                  (1u << USB_SOURCE_LCD);
+  n = hid_json::encode_device_status(buf, sizeof(buf), 0, s);
+  check(n > 0 && is_json(buf) &&
+            std::strstr(buf, "\"usbSource\":\"lcd\",\"usbSources\":"
+                             "[\"mechanical\",\"motor\",\"lcd\"]}") != nullptr,
+        "device status usb sources");
+  /* Too small a buffer fails cleanly. */
+  check(hid_json::encode_device_status(buf, 150, 0, s) < 0,
+        "device status overflow");
   const char *names[] = {"unconfigured", "idle",      "prefill",
                          "active",       "suspended", "error"};
   for (int i = 0; i <= static_cast<int>(STREAM_STATE_STREAM_ERROR); i++) {

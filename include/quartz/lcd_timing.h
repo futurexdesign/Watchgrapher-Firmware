@@ -111,6 +111,12 @@ public:
      * otherwise the top four are selected on the first block. */
     std::array<uint16_t, kMaxHarmonics> harmonics{};
     uint8_t harmonic_count = 0; /**< Valid entries in {@link harmonics}. */
+    /** Auto-selection ranks odd k only. For a drive whose sign inverts
+     * each half period (the LCD), even harmonics carry no pattern, only
+     * whatever else is near them: on the bench G-Shock (2026-12-10) a
+     * fading ~462 Hz component sat on k = 18 of 25.6 Hz and outranked
+     * every odd harmonic on the first blocks. */
+    bool odd_only = false;
     uint64_t origin = 0;        /**< Absolute index of block 0's start. */
     uint32_t first_block = 0;   /**< First block index to use. */
   };
@@ -217,8 +223,28 @@ private:
  * out.
  *
  * Stage 1 ({@code lcd_period()}): over the first 2 s, the high-passed signal
- * goes into a delay line and four lag products are accumulated, one per
- * candidate {@code f in {128, 64, 32, 16} Hz} at lag {@code round(fs/f)}.
+ * goes into a delay line and one lag product is accumulated per candidate
+ * pattern rate {@code f = 32768/N Hz}, {@code N} in
+ * {@link kCandidateDividers}, at lag {@code round(fs·N/32768)}.
+ *
+ * Why 32768/N and not just {128, 64, 32, 16} Hz: the LCD drive is divided
+ * down from the watch crystal, but not always by a power of two. A
+ * multiplexed (1/3-duty) drive steps through 3 commons per polarity, so its
+ * frame is 6 slots; a Casio measured on the bench (2026-12-09) drives slots
+ * at 32768/192 = 170.67 Hz and frames at 32768/1152 = 28.44 Hz. Its true
+ * period at 48 kHz is 1687.5 samples, nowhere near the 1500 of a 32 Hz
+ * candidate, so the old four-candidate search never locked. A G-Shock
+ * measured on the bench (2026-12-10) has a 1/5-duty drive: ten slots of
+ * 32768/128 Hz per frame, frames at 32768/1280 = 25.6 Hz (1875 samples at
+ * 48 kHz). The divider list covers 2^k, 3·2^k, 5·2^k and 9·2^k from
+ * 14.2 Hz to 128 Hz. Keeping the
+ * nominal exact (a {@link Rational}) matters: the phase slope is measured
+ * against {@code k·f0}, so f0 must be the watch's own nominal, not a
+ * rounded one. The drive inverts each half frame, so the pattern has only
+ * odd harmonics of f0: a candidate at 2·f0 sees anti-correlation and is
+ * rejected, and the highest candidate above the threshold is the frame.
+ * Half-sample lag rounding (1687.5 -> 1688) costs almost nothing: after the
+ * 400 Hz high-pass the spikes are about 1 ms wide.
  * The reference subtracts the 2 s mean before correlating; with the sums
  * {@code S = Σy}, {@code Q = Σy²}, {@code P_L = Σ y[n]·y[n-L]} and the head
  * and tail sums of the first and last L samples, the mean-removed
@@ -232,11 +258,12 @@ private:
  * Stage 2 ({@code harmonic_phase_rate(y, fs, f0)}): the delay line is
  * re-used as the tracker's fold buffer, 0.5 s blocks, {@code f_max} 2.5 kHz,
  * top four harmonics chosen on the first tracked block. The tracker needs
- * two folds of {@code b = fs/f0} for its spread-out harmonic ranking. That
- * fits every pattern rate at 48 kHz (16 Hz: 2 x 3000 <= 6256). At 96 kHz,
- * which is only the crystal capture mode, a 16 Hz pattern would need
- * 2 x 6000 and is reported as {@code kUnsupportedRate}; 32 Hz and above
- * fit.
+ * two folds of {@code b} samples, where {@code f0/fs = a/b} in lowest terms,
+ * for its spread-out harmonic ranking. At 48 kHz the largest {@code b} is
+ * 3375 (113.8, 56.9, 28.4 and 14.2 Hz): 2 x 3375 <= {@link kBufferCap}, so
+ * every candidate fits. At 96 kHz, which is only the crystal capture mode,
+ * 21.3, 16 and 14.2 Hz need 2 x 4500 or more and are reported as
+ * {@code kUnsupportedRate}; 28.4 Hz and above fit.
  *
  * Streaming difference from the reference (reported per handoff rule 1):
  * the reference selects harmonics on block 0 and fits blocks 0..end, which
@@ -247,22 +274,51 @@ private:
  */
 class LcdTiming {
 public:
-  /** Candidate pattern rates, highest first (Hz). */
-  static constexpr std::array<uint32_t, 4> kCandidatesHz = {128u, 64u, 32u,
-                                                            16u};
+  /** Crystal the LCD drive is divided from (Hz). */
+  static constexpr uint32_t kCrystalHz = 32768u;
+  /** Candidate dividers N, pattern rate 32768/N Hz, highest rate first:
+   * 128, 113.8, 102.4, 85.3, 64, 56.9, 51.2, 42.7, 32, 28.4, 25.6, 21.3,
+   * 16 and 14.2 Hz. */
+  static constexpr std::array<uint32_t, kLcdCandidateCount> kCandidateDividers =
+      {256u, 288u,  320u,  384u,  512u,  576u,  640u,
+       768u, 1024u, 1152u, 1280u, 1536u, 2048u, 2304u};
   /** Autocorrelation record (s). */
   static constexpr double kPeriodSeconds = 2.0;
   /** Normalised autocorrelation a candidate must exceed. */
   static constexpr double kPeriodThreshold = 0.8;
+  /**
+   * Weak-pattern fallback, used only when no candidate passes
+   * {@link kPeriodThreshold}. Interference that is not periodic at the
+   * frame rate (mains harmonics, a free-running oscillator in or near the
+   * watch) lowers r at the true lag without raising it elsewhere: the bench
+   * G-Shock (2026-12-10) read r = 0.46..0.63 at 32768/1280 Hz with every
+   * other candidate at or below 0.24. The fallback takes the best r if it
+   * is at least {@link kWeakFloor}, picks the highest candidate within
+   * {@link kWeakRelated} of it (as the strong rule picks the highest, so a
+   * multiple of the true period never wins), and accepts it only if every
+   * candidate whose lag is not a whole multiple of the winner's stays below
+   * {@link kWeakMargin}·best. A tone or hum correlates as a cosine at many
+   * lags and fails that test.
+   */
+  static constexpr double kWeakFloor = 0.35;
+  /** See {@link kWeakFloor}. */
+  static constexpr double kWeakRelated = 0.8;
+  /** See {@link kWeakFloor}. */
+  static constexpr double kWeakMargin = 0.5;
   /** Phase block (s). */
   static constexpr double kBlockSeconds = 0.5;
   /** Highest harmonic frequency (Hz). */
   static constexpr double kFMaxHz = 2500.0;
-  /** Longest lag: fs/16 at the highest rate. */
-  static constexpr std::size_t kMaxLag = kMaxSampleRateHz / 16u;
+  /** Longest lag: the lowest candidate rate at the highest sample rate
+   * (6750 samples: 96 kHz, 32768/2304 Hz). */
+  static constexpr std::size_t kMaxLag =
+      (static_cast<std::size_t>(kMaxSampleRateHz) * 2304u + kCrystalHz / 2u) /
+      kCrystalHz;
   /** Delay line / fold buffer (floats): the longest lag plus one chunk, so
    * a chunk never overwrites the partners of its own samples. */
   static constexpr std::size_t kBufferCap = kMaxLag + kChunk;
+  static_assert(2u * 3375u <= kBufferCap,
+                "every candidate's two folds must fit at 48 kHz");
 
   LcdTiming() noexcept = default;
   LcdTiming(const LcdTiming &) = delete;
@@ -310,8 +366,13 @@ private:
    */
   std::size_t accumulate_period(const float *y, std::size_t n) noexcept;
 
-  /** Evaluates the four candidates and starts the tracker. */
+  /** Evaluates the candidates and starts the tracker. */
   void decide_period() noexcept;
+
+  /** @return The candidate the weak-pattern fallback accepts
+   * ({@link kWeakFloor}), or {@code kLcdCandidateCount} for none. Needs
+   * {@code autocorr_} and {@code lag_} filled. */
+  [[nodiscard]] std::size_t weak_pattern() const noexcept;
 
   /**
    * Σ buf[pa+i]·buf[pb+i], i < len, positions modulo the ring, via
@@ -329,14 +390,14 @@ private:
   uint64_t origin_ = 0;               /**< Absolute index of sample 0. */
   uint64_t seen_ = 0;                 /**< Samples since reset. */
   uint32_t record_len_ = 0;           /**< int(2·fs). */
-  std::array<uint32_t, 4> lag_{};     /**< round(fs / f) per candidate. */
-  std::array<double, 4> cross_{};     /**< P_L per candidate. */
-  std::array<double, 4> head_{};      /**< Σ of the first L samples. */
+  std::array<uint32_t, kLcdCandidateCount> lag_{}; /**< round(fs·N/32768). */
+  std::array<double, kLcdCandidateCount> cross_{}; /**< P_L per candidate. */
+  std::array<double, kLcdCandidateCount> head_{};  /**< Σ of the first L. */
   double sum_ = 0.0;                  /**< Σ y over the record. */
   double sumsq_ = 0.0;                /**< Σ y² over the record. */
   LcdStatus status_ = LcdStatus::kDetectingPeriod; /**< Progress. */
-  uint32_t pattern_hz_ = 0;                        /**< Chosen f0 (Hz). */
-  std::array<float, 4> autocorr_{}; /**< r(L)/r0 per candidate. */
+  Rational pattern_{0u, 1u}; /**< Chosen f0 = 32768/N; num 0 = none. */
+  std::array<float, kLcdCandidateCount> autocorr_{}; /**< r(L)/r0. */
   bool clipped_ = false;            /**< Any railed code since reset. */
 };
 

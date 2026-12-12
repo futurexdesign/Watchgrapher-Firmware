@@ -60,7 +60,7 @@ signals:
   lcd:
     channel: right
     confidence: sim+est
-    pattern_repetition_hz_candidates: [128, 64, 32, 16]
+    pattern_repetition_hz_candidates: "32768/N, N in [256, 288, 320, 384, 512, 576, 640, 768, 1024, 1152, 1280, 1536, 2048, 2304]"   # 2026-12-09: bench Casio frames at 32768/1152 = 28.44 Hz; 2026-12-10: G-Shock (1/5 duty) at 32768/1280 = 25.6 Hz
     static_drive_hz: 64
     multiplex: "frame 64 Hz with inversion, pattern 32 Hz typical"
     coupling_pf: {weak: 0.05, typical: 0.2, strong: 0.5}

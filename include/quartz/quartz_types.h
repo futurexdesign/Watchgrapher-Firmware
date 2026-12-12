@@ -266,15 +266,24 @@ enum class LcdStatus : uint8_t {
   return "?";
 }
 
+/** Number of LCD pattern-rate candidates ({@code
+ * LcdTiming::kCandidateDividers}). */
+inline constexpr std::size_t kLcdCandidateCount = 14u;
+
 /** Snapshot of the LCD measurement ({@code lcd_rate()} in the reference). */
 struct LcdResult {
   LcdStatus status = LcdStatus::kDetectingPeriod;
-  /** Pattern repetition rate (Hz) chosen by the autocorrelation, 0 until
-   * known or when none passed. */
+  /** Pattern repetition rate chosen by the autocorrelation, exactly
+   * 32768/N Hz ({@code {32768, N}}); {@code {0, 1}} until known or when none
+   * passed. */
+  Rational pattern{0u, 1u};
+  /** {@link pattern} rounded to whole hertz (28 for 32768/1152 = 28.44 Hz),
+   * for display and the C structs; 0 until known. */
   uint32_t pattern_hz = 0;
-  /** Normalised autocorrelation at lag fs/f for f = 128, 64, 32, 16 Hz (in
-   * that order), valid once the period is decided. */
-  std::array<float, 4> autocorr{};
+  /** Normalised autocorrelation at lag round(fs·N/32768) per candidate, in
+   * {@code LcdTiming::kCandidateDividers} order (highest rate first), valid
+   * once the period is decided. */
+  std::array<float, kLcdCandidateCount> autocorr{};
   /** Phase-slope rate, once at least two blocks are in the fit. */
   std::optional<PhaseRate> rate;
 };

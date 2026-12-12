@@ -225,7 +225,8 @@ typedef struct {
 typedef struct {
   bool valid;                     /**< A phase-slope rate exists. */
   dsp_quartz_lcd_status_t status; /**< Progress. */
-  uint32_t f0_hz; /**< Pattern rate 16/32/64/128 Hz, 0 until known. */
+  uint32_t f0_hz; /**< Pattern rate 32768/N Hz rounded to whole hertz
+                      (28 for 28.44), 0 until known. */
   uint16_t harmonics[DSP_QUARTZ_MAX_HARMONICS]; /**< Harmonic numbers k. */
   uint8_t harmonic_count; /**< Valid entries in {@code harmonics}. */
   uint32_t blocks;        /**< 0.5 s phase blocks in the fit. */

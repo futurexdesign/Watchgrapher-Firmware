@@ -200,29 +200,56 @@ def motor_rate(t, pol, step_s=None, jump_us=20.0):
 
 
 # =========================================================================== LCD
-def lcd_period(y, fs, candidates_hz=(128.0, 64.0, 32.0, 16.0), seconds=2.0):
-    """Pattern repetition rate: the highest candidate whose period gives a strong positive autocorrelation."""
+# LCD frames are divided from the 32768 Hz crystal, not always by a power of two: a 1/3-duty
+# (three-common) drive has six slots per frame.  A Casio on the bench (2026-12-09) frames at
+# 32768/1152 = 28.44 Hz; a G-Shock (2026-12-10, 1/5 duty, ten slots per frame) at 32768/1280 = 25.6 Hz.
+# Dividers 2^k, 3*2^k, 5*2^k and 9*2^k cover 14.2 to 128 Hz.
+LCD_CANDIDATE_DIVIDERS = (256, 288, 320, 384, 512, 576, 640, 768, 1024, 1152, 1280, 1536, 2048, 2304)
+LCD_CANDIDATES_HZ = tuple(32768.0 / n for n in LCD_CANDIDATE_DIVIDERS)
+
+
+def lcd_period(y, fs, candidates_hz=LCD_CANDIDATES_HZ, seconds=2.0):
+    """Pattern repetition rate: the highest candidate whose period gives a strong positive autocorrelation.
+
+    Returns the exact nominal (32768/N), which harmonic_phase_rate needs as f_nom."""
     seg = y[: int(seconds * fs)]
     seg = seg - seg.mean()
     r0 = float(np.dot(seg, seg))
-    best = None
-    for f in sorted(candidates_hz, reverse=True):
-        L = int(round(fs / f))
-        r = float(np.dot(seg[:-L], seg[L:])) / r0
+    fs_sorted = sorted(candidates_hz, reverse=True)
+    lags = [int(np.floor(fs / f + 0.5)) for f in fs_sorted]  # half rounds up, as the firmware's integer lag
+    rs = [float(np.dot(seg[:-L], seg[L:])) / r0 for L in lags]
+    for f, r in zip(fs_sorted, rs):
         if r > 0.8:
-            best = f
-            break
-    return best
+            return f
+    # Weak-pattern fallback (firmware LcdTiming::kWeakFloor): interference that is not periodic at
+    # the frame rate lowers r at the true lag without raising it elsewhere (2026-12-10 bench
+    # G-Shock: r = 0.46..0.63 at 32768/1280 Hz, every other candidate <= 0.24).  Accept the
+    # highest candidate within 0.8 of the best r (>= 0.35) if every candidate whose lag is not a
+    # whole multiple of the winner's stays below half the best r; a tone or hum fails that.
+    best = int(np.argmax(rs))
+    if rs[best] < 0.35:
+        return None
+    win = next(i for i in range(best + 1) if rs[i] >= 0.8 * rs[best])
+
+    def multiple(a, b):
+        q = b / a
+        return b >= a and abs(q - round(q)) <= 0.01 * q
+
+    if any(not multiple(lags[win], lags[i]) and rs[i] >= 0.5 * rs[best] for i in range(len(rs))):
+        return None
+    return fs_sorted[win]
 
 
-def harmonic_phase_rate(y, fs, f_nom, block_s=0.5, f_max=2500.0, harmonics=None):
+def harmonic_phase_rate(y, fs, f_nom, block_s=0.5, f_max=2500.0, harmonics=None, odd_only=False):
     """Rate of a periodic signal with nominal repetition f_nom.
 
     For each block, the complex amplitude of the strongest harmonics k*f_nom (k*f_nom <= f_max, so
     that +-100 ppm moves the phase by well under half a cycle per block) is taken with a
     single-bin DFT (a Goertzel filter in firmware).  Phases are unwrapped block to block,
     divided by k, and fitted with a straight line; slope / (2*pi*f_nom) is the fractional
-    frequency error."""
+    frequency error.  odd_only ranks odd k only: a drive that inverts each half period has no
+    even harmonics, so an even bin holds only interference (2026-12-10 bench G-Shock: a fading
+    ~462 Hz component on k = 18 of 25.6 Hz outranked every odd harmonic)."""
     nb = int(block_s * fs)
     nblk = len(y) // nb
     t = np.arange(nb) / fs
@@ -230,9 +257,10 @@ def harmonic_phase_rate(y, fs, f_nom, block_s=0.5, f_max=2500.0, harmonics=None)
     if ks is None:
         kmax = int(f_max // f_nom)
         X = np.fft.rfft(y[:nb] * np.hanning(nb))
-        mags = [abs(X[int(round(k * f_nom * nb / fs))]) for k in range(1, kmax + 1)]
+        cand = list(range(1, kmax + 1, 2 if odd_only else 1))
+        mags = [abs(X[int(round(k * f_nom * nb / fs))]) for k in cand]
         order = np.argsort(mags)[::-1]
-        ks = [int(o + 1) for o in order[:4]]
+        ks = [cand[o] for o in order[:4]]
     tc = []
     ph = {k: [] for k in ks}
     w = np.hanning(nb)
@@ -260,7 +288,7 @@ def lcd_rate(x, fs):
     f = lcd_period(y, fs)
     if f is None:
         return {"error": "no periodic LCD signal found"}
-    out = harmonic_phase_rate(y, fs, f)
+    out = harmonic_phase_rate(y, fs, f, odd_only=True)
     out["pattern_repetition_hz"] = f
     return out
 

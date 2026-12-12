@@ -588,12 +588,24 @@ int encode_diag(char *dst, std::size_t dstlen, int off,
 
 int encode_device_status(char *dst, std::size_t dstlen, int off,
                          const device_status_t &s) {
-  return appendf(dst, dstlen, off,
-                 "{\"mode\":\"%s\",\"running\":%s,\"runRequested\":%s,"
-                 "\"usbStreaming\":%s,\"streamState\":\"%s\",\"saved\":%s}",
-                 device_mode_text(s.mode), jbool(s.running),
-                 jbool(s.run_requested), jbool(s.usb_streaming),
-                 stream_state_text(s.stream_state), jbool(s.saved));
+  off = appendf(dst, dstlen, off,
+                "{\"mode\":\"%s\",\"running\":%s,\"runRequested\":%s,"
+                "\"usbStreaming\":%s,\"streamState\":\"%s\",\"saved\":%s,"
+                "\"usbSource\":\"%s\",\"usbSources\":[",
+                device_mode_text(s.mode), jbool(s.running),
+                jbool(s.run_requested), jbool(s.usb_streaming),
+                stream_state_text(s.stream_state), jbool(s.saved),
+                pickup_usb_source_name(s.usb_source));
+  bool first = true;
+  for (unsigned i = 0; i < USB_SOURCE_COUNT && off >= 0; i++) {
+    if ((s.usb_sources & (1u << i)) == 0u) {
+      continue;
+    }
+    off = appendf(dst, dstlen, off, "%s\"%s\"", first ? "" : ",",
+                  pickup_usb_source_name(static_cast<usb_source_t>(i)));
+    first = false;
+  }
+  return appendf(dst, dstlen, off, "]}");
 }
 
 int encode_beat(char *dst, std::size_t dstlen, int off, const dsp_beat_t &b) {

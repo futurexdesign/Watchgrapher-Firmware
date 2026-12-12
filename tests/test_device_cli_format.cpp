@@ -61,7 +61,11 @@ int main() {
   s.saved = true;
   eq(Cli::formatDeviceStatus(s, "standalone", buf, sizeof(buf)),
      "device mode=standalone running=yes run_requested=yes usb_streaming=no "
-     "stream=idle saved=yes");
+     "stream=idle saved=yes usb_source=mechanical");
+  s.usb_source = USB_SOURCE_LCD;
+  check(std::strstr(Cli::formatDeviceStatus(s, "usbMic", buf, sizeof(buf)),
+                    "usb_source=lcd") != nullptr,
+        "usb source text");
   s.stream_state = STREAM_STATE_STREAM_ERROR;
   check(std::strstr(Cli::formatDeviceStatus(s, "usbMic", buf, sizeof(buf)),
                     "stream=error") != nullptr,

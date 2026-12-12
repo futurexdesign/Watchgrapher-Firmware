@@ -86,6 +86,7 @@ static void publish_ui_snapshot(void) {
   ui_snapshot_t s{};
   s.streaming = usb_audio_streaming() || audio_source_capture_running();
   s.standalone = device_mode_get() == DEVICE_MODE_STANDALONE;
+  s.usb_source = pickup_usb_source();
   if (!s.standalone && s.streaming) {
     dsp_metrics_t m{};
     control_api_get_metrics(&m);

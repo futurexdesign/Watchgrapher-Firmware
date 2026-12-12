@@ -106,10 +106,10 @@ inline const char *formatDeviceStatus(const device_status_t &s,
                                       std::size_t n) noexcept {
   std::snprintf(buf, n,
                 "device mode=%s running=%s run_requested=%s usb_streaming=%s "
-                "stream=%s saved=%s",
+                "stream=%s saved=%s usb_source=%s",
                 mode_name, yesNo(s.running), yesNo(s.run_requested),
                 yesNo(s.usb_streaming), streamStateText(s.stream_state),
-                yesNo(s.saved));
+                yesNo(s.saved), pickup_usb_source_name(s.usb_source));
   return buf;
 }
 

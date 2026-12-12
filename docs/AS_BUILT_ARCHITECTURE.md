@@ -501,10 +501,10 @@ Parameters are not saved. At boot: gate `0` (until two inhibition events), fork 
 **LCD pipeline** (RIGHT):
 
 1. 400 Hz high-pass.
-2. Pattern search over the first 2 s: single-pass autocorrelation sums at lags fs/f0 for f0 ∈ {128, 64, 32, 16} Hz. The highest f0 with normalised r > 0.8 wins. If none passes, the engine starts a new search at the next block and counts it in `lcd.retries`; the watch is often placed after the mode is selected.
+2. Pattern search over the first 2 s: single-pass autocorrelation sums at lags round(fs·N/32768) for f0 = 32768/N, N ∈ {256, 288, 320, 384, 512, 576, 640, 768, 1024, 1152, 1280, 1536, 2048, 2304} (128 down to 14.2 Hz; a bench Casio frames at 32768/1152 = 28.44 Hz, a G-Shock at 32768/1280 = 25.6 Hz). The highest f0 with normalised r > 0.8 wins. If none passes, a weak-pattern fallback (`kWeakFloor`) accepts the highest candidate within 0.8 of the best r, if that best r is at least 0.35 and every candidate whose lag is not a whole multiple of the winner's stays below half of it: interference that does not repeat at the frame rate (mains harmonics, a free-running oscillator) lowers r at the true lag without raising it elsewhere, while a tone or hum correlates at many lags and is refused (the bench G-Shock read r = 0.46–0.63 under hum, every other candidate ≤ 0.24). If that fails too, the engine starts a new search at the next block and counts it in `lcd.retries`; the watch is often placed after the mode is selected.
 3. `HarmonicPhaseTracker`:
    - 0.5 s Hann-windowed blocks are folded modulo the carrier period `b` (f0/fs = a/b) on the absolute sample index, so phases stay referenced to absolute time with integer arithmetic only.
-   - On the first tracked block, the four strongest harmonics with k·f0 ≤ 2.5 kHz are ranked by Goertzel magnitude. The ranking is **spread over calls**, at most 8192 Goertzel steps per `process()` call (≤ 0.2 ms), with the first block parked in the second half of the buffer.
+   - On the first tracked block, the four strongest **odd** harmonics with k·f0 ≤ 2.5 kHz are ranked by Goertzel magnitude (the drive inverts each half frame, so an even bin holds only interference; a bench G-Shock had a fading ~462 Hz component on k = 18 of 25.6 Hz that outranked every odd harmonic). The ranking is **spread over calls**, at most 8192 Goertzel steps per `process()` call (≤ 0.2 ms), with the first block parked in the second half of the buffer.
    - Per block, single-bin DFTs give the phases. Each phase is unwrapped, divided by k, and fitted to a line against block time. eps = Σk·slope / Σk / (2π·f0), and the rate is 86400·eps.
    - A rate needs two blocks.
 4. The LCD is driven from before the trimming stage, so it cannot see inhibition. It gives the oscillator rate.
@@ -746,7 +746,7 @@ Quartz constants (`quartz_engine.h`, `quartz_types.h`, library headers, `dsp_qua
 | `kAllowedStepS` | {1, 2, 2.5, 5, 10, 20, 30, 60} s |
 | `MotorRateFit::kCapacity` / `kEventWindow` / `kReplayPulsesPerCall` | 2048 pulses / 31 / 16 |
 | `XcorrTimestamper::kTemplatePulses` | 4 |
-| `LcdTiming` candidates / `kPeriodSeconds` / threshold | {128, 64, 32, 16} Hz / 2 s / 0.8 |
+| `LcdTiming` candidates / `kPeriodSeconds` / threshold | 32768/N Hz, 14 dividers (`kCandidateDividers`) / 2 s / 0.8, weak fallback 0.35 floor, 0.8 related, 0.5 margin |
 | `LcdTiming::kBlockSeconds` / `kFMaxHz` | 0.5 s / 2500 Hz |
 | `HarmonicPhaseTracker::kMaxHarmonics` / `kRankStepsPerCall` | 4 / 8192 |
 | `ToneTiming::kForkBlockSeconds` / `kCrystalBlockSeconds` | 0.25 s / 0.05 s |

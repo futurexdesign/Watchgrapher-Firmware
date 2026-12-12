@@ -274,6 +274,7 @@ Most ops map through `control_api`. CLI string commands (`dsp set …`) are **no
 | `quartzRestart` | — | `DspQuartz` after starting a new measurement in the active mode (also leaves `done`). `badRequest` in mechanical mode or without quartz |
 | `getDevice` | — | `DeviceStatus` (§5.5) |
 | `setDevice` | `mode`: `"usbMic"` \| `"standalone"` | `DeviceStatus`; persists the mode to flash. `badParam`; `busy` while a USB stream is open |
+| `setUsbSource` | `source`: `"mechanical"` \| `"motor"` \| `"lcd"` | `DeviceStatus`; what the USB audio stream carries in `usbMic` mode (§5.5.1). RAM only, allowed while streaming. `badParam` |
 | `start` | — | `DeviceStatus` after setting the run latch (§5.4). `badRequest` if the backend is unhealthy |
 | `stop` | — | `DeviceStatus` after clearing the run latch. Never fails |
 | `getBeats` | optional `max` (1..`caps.beatsMax` = 8, default 8), optional `packed` (boolean) | `{ "beats": DspBeat[] }` (§8.7), newest first; with `packed: true` `{ "p": "<base64>" }` (§5.6.1), `max` up to 32 |
@@ -284,7 +285,7 @@ Most ops map through `control_api`. CLI string commands (`dsp set …`) are **no
 | `getLink` | — | `{ "usbHid": { "mounted" }, "ble"?: { … }, "control": { … } }` (§5.10). Owner-only under §4.6: a non-owner gets `linkBusy` while another link holds a live lease; otherwise the request auto-claims control. Read `hello.control` to see the owner without claiming. H7 |
 | `getDiag` | — | The diagnostic counters, camelCase (§5.10). Same ownership rule as `getLink` (§4.6): `linkBusy` for a non-owner while another link holds a live lease, otherwise auto-claim. H7 |
 
-Quartz settings (mode, gate, fork frequency, timestamp method, threshold) are part of `getState` / `patchState` (§6), not separate ops. Device mode and run control (`getDevice`, `setDevice`, `start`, `stop`) are described in §5.4 and §5.5.
+Quartz settings (mode, gate, fork frequency, timestamp method, threshold) are part of `getState` / `patchState` (§6), not separate ops. Device mode, the USB audio source and run control (`getDevice`, `setDevice`, `setUsbSource`, `start`, `stop`) are described in §5.4 and §5.5.
 
 ### 5.1 `hello` result
 
@@ -489,15 +490,16 @@ A reply to `stop` is built immediately; the capture backend stops on the next ma
 
 **Standalone and the USB audio feed.** In `standalone` mode the capture backends do not push to the PCM ring and skip the 24 to 48 kHz repeat; if a host nevertheless opens the audio stream, the USB IN packets are **zero-filled** (silence, not an underrun) and `usbStreaming` is still reported `true`. A standalone device therefore never makes a sound recording; it only reports results.
 
-**Display.** The OLED header shows `SA` (standalone) or `USB` (see [DISPLAY.md](DISPLAY.md)). CLI: `device` / `device mode usbmic|standalone`, `run start|stop|status`.
+**Display.** The OLED header shows `SA` (standalone) or `USB` (see [DISPLAY.md](DISPLAY.md)); in `usbMic` the bottom line names a quartz USB audio source (`MOTOR coil -> host`, `LCD pickup -> host`). CLI: `device` / `device mode usbmic|standalone` / `device source mechanical|motor|lcd`, `run start|stop|status`.
 
-### 5.5 `getDevice` / `setDevice` / `start` / `stop`
+### 5.5 `getDevice` / `setDevice` / `setUsbSource` / `start` / `stop`
 
-All four reply with `DeviceStatus`:
+All five reply with `DeviceStatus`:
 
 ```json
 { "mode": "standalone", "running": true, "runRequested": true,
-  "usbStreaming": false, "streamState": "idle", "saved": true }
+  "usbStreaming": false, "streamState": "idle", "saved": true,
+  "usbSource": "mechanical", "usbSources": ["mechanical", "motor", "lcd"] }
 ```
 
 | Key | Type | Meaning |
@@ -508,6 +510,8 @@ All four reply with `DeviceStatus`:
 | `usbStreaming` | bool | The USB host has the audio stream open |
 | `streamState` | string | `unconfigured` (not mounted) \| `idle` (enumerated, no stream) \| `prefill` \| `active` \| `suspended` (bus suspend) \| `error` (capture backend failed to initialise) |
 | `saved` | bool | Flash holds the current mode |
+| `usbSource` | `"mechanical"` \| `"motor"` \| `"lcd"` | What the USB audio stream carries in `usbMic` mode (§5.5.1). Absent from firmware before this key: treat as `"mechanical"` |
+| `usbSources` | string[] | The sources this board can stream, in that order: `mechanical` always, `motor` with the pickup MUX, `lcd` with the PCM1808 (the only stereo source) |
 
 Requests:
 
@@ -517,6 +521,26 @@ Requests:
 ```
 
 `setDevice` mode names are matched case-insensitively; besides `usbMic` / `standalone` the firmware also takes `usb_mic`, `usb` and `sa`, but hosts should send the canonical names. Errors: `badParam` `device.mode must be usbMic or standalone` (missing or unknown `mode`); `busy` `close the audio stream before changing mode`; `flashError` `flash write failed` (the previous mode is kept); `start`: `badRequest` `capture backend error (stream state: error)`. `getDevice` and `stop` never fail.
+
+#### 5.5.1 USB audio source
+
+```json
+{ "v": 1, "id": 33, "op": "setUsbSource", "source": "motor" }
+```
+
+In `usbMic` mode the timing engines are off, so the pickup the stream carries is chosen by the host:
+
+| `usbSource` | Streamed input | Pickup MUX (LEFT) |
+|---|---|---|
+| `mechanical` | LEFT: the mechanical (beat) pickup. Boot default | LOW |
+| `motor` | LEFT: the inductive coil (quartz stepper-motor pulses, tuning fork) | HIGH |
+| `lcd` | RIGHT: the capacitive pickup (quartz LCD drive) | LOW |
+
+The chosen input replaces LEFT at the input of the DSP pipeline, so it passes through the same USB processing chain (filters, gain) as the mechanical pickup, and the tick detection and level meters read it. The mechanical chain's high-pass and band filters are tuned for ticks; set them on the DSP page if the host program wants the raw motor pulses or LCD waveform.
+
+The setting is kept in RAM only (boot selects `mechanical`), needs no flash write and is therefore allowed while the stream is open; the switch lands between two capture blocks. In `standalone` it is kept but has no effect: there the MUX follows `quartz.mode` and the pipeline reads LEFT. Names are matched case-insensitively (`mech` is also taken). Errors: `badParam` `source must be mechanical, motor or lcd`; `badParam` `this board cannot stream that source` (not in `usbSources`).
+
+Since `usbMic` no longer runs the quartz engine, `quartz.mode` does not move the MUX there; `usbSource` does.
 
 ### 5.6 `getBeats` and the `beats` stream
 

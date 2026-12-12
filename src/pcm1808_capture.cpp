@@ -30,6 +30,7 @@
 #include "pcm1808_format.h"
 #include "pcm1808_i2s.pio.h"
 #include "pcm1808_rate.h"
+#include "pickup_mux.h"
 #include "quartz/quartz_engine.h"
 
 #include <hardware/dma.h>
@@ -478,6 +479,10 @@ void pcm1808_capture_process(void) {
     audio_sample_t *mono = g_block_mono;
 
     auto *d = diagnostics_get();
+    /* USB microphone mode with the LCD source: the DSP graph, and so the USB
+     * stream, reads the capacitive pickup on RIGHT (pickup_mux.h). The
+     * quartz engine still gets both channels. */
+    const bool right_in = pickup_reads_right();
     for (uint32_t f = 0; f < APP_PCM1808_DMA_FRAMES; f++) {
       uint32_t left = local[f * 2u];
       uint32_t right = local[f * 2u + 1u];
@@ -494,7 +499,7 @@ void pcm1808_capture_process(void) {
       if (left24 == APP_PCM24_FULL_SCALE || left24 == APP_PCM24_MIN) {
         d->pcm1808_saturated_count++;
       }
-      in_fs[f] = dsp_sample_from_pcm1808_left24(left24);
+      in_fs[f] = dsp_sample_from_pcm1808_left24(right_in ? right24 : left24);
       g_block_left24[f] = left24;
       g_block_right24[f] = right24;
     }

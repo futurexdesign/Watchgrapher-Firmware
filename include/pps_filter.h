@@ -84,6 +84,6 @@ static inline double pps_filter_ppm(const pps_filter_t *f) {
   if (f->n == 0u || f->nominal == 0u) {
     return 0.0;
   }
-  const double mean = (double)f->sum / (double)f->n;
-  return (mean / (double)f->nominal - 1.0) * 1e6;
+  const double mean = static_cast<double>(f->sum) / static_cast<double>(f->n);
+  return (mean / static_cast<double>(f->nominal) - 1.0) * 1e6;
 }

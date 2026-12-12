@@ -1290,6 +1290,31 @@ bool apply_set_device(int64_t id, const char *req) {
 }
 
 /**
+ * {@code setUsbSource}: what the USB audio stream carries in USB microphone
+ * mode ({@code mechanical}, {@code motor} or {@code lcd}). RAM only, so it is
+ * allowed while the stream is open.
+ *
+ * @param id Request id, for the error reply.
+ * @param req Request JSON ({@code source}).
+ * @return {@code false} after replying {@code badParam} (missing, unknown or
+ *         not on this board).
+ */
+bool apply_set_usb_source(int64_t id, const char *req) {
+  char name[16];
+  usb_source_t src;
+  if (!json::get_string(req, "source", name, sizeof(name)) ||
+      !pickup_usb_source_from_name(name, &src)) {
+    send_error(id, "badParam", "source must be mechanical, motor or lcd");
+    return false;
+  }
+  if (!pickup_usb_source_set(src)) {
+    send_error(id, "badParam", "this board cannot stream that source");
+    return false;
+  }
+  return true;
+}
+
+/**
  * {@code start}: sets the run latch.
  *
  * @param id Request id, for the error reply.
@@ -1392,6 +1417,7 @@ const OpHandler kOps[] = {
     {"quartzRestart", result_quartz, apply_quartz_restart},
     {"getDevice", result_device},
     {"setDevice", result_device, apply_set_device},
+    {"setUsbSource", result_device, apply_set_usb_source},
     {"start", result_device, apply_start},
     {"stop", result_device, apply_stop},
     {"getBeats", result_beats},

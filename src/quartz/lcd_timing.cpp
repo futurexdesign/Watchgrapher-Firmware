@@ -197,8 +197,9 @@ void HarmonicPhaseTracker::process(const float *y, std::size_t n,
 }
 
 /*
- * Ranking of candidate harmonics k = rank_k_ .. rank_kmax_ on the parked
- * fold, by Goertzel magnitude. This is the reference's
+ * Ranking of candidate harmonics k = rank_k_ .. rank_kmax_ (odd k only
+ * when {@code odd_only}) on the parked fold, by Goertzel magnitude. This is
+ * the reference's
  *   X = rfft(y[:nb]·hanning(nb)); mags[k] = |X[round(k·f0·nb/fs)]|;
  *   ks = argsort(mags)[::-1][:4]
  * with the exact frequency k·f0 in place of the nearest bin. For the LCD
@@ -216,7 +217,8 @@ void HarmonicPhaseTracker::process(const float *y, std::size_t n,
 void HarmonicPhaseTracker::rank_step(uint32_t budget) noexcept {
   uint64_t spent = 0u;
   while (rank_k_ <= rank_kmax_ && (spent == 0u || spent + ratio_.b <= budget)) {
-    const uint32_t k = rank_k_++;
+    const uint32_t k = rank_k_;
+    rank_k_ += cfg_.odd_only ? 2u : 1u;
     spent += ratio_.b;
     const double mag = std::abs(goertzel(parked_, ratio_.b, harmonic_ratio(k)));
     std::size_t pos = k_count_;
@@ -353,9 +355,11 @@ bool LcdTiming::configure(uint32_t fs_hz) noexcept {
 /*
  * Back to stage 1:
  *  - record_len_ = int(2·fs), as seg = y[:int(seconds*fs)] in lcd_period();
- *  - lag_[i] = round(fs/f_i), as L = int(round(fs / f)). At 48 kHz these are
- *    375, 750, 1500 and 3000 samples, and at 96 kHz twice that, which is why
- *    the delay line is sized fs_max/16 + one chunk.
+ *  - lag_[i] = round(fs·N_i/32768), as L = int(round(fs / f)) with
+ *    f = 32768/N. At 48 kHz these run from 375 (128 Hz) to 3375 samples
+ *    (14.2 Hz), and at 96 kHz twice that, which is why the delay line is
+ *    sized for 6750 + one chunk. Integer arithmetic, so the lags are exact
+ *    and identical on every platform (a .5 rounds up).
  */
 void LcdTiming::reset(uint64_t first_index) noexcept {
   hpf_.reset();
@@ -364,16 +368,17 @@ void LcdTiming::reset(uint64_t first_index) noexcept {
   seen_ = 0u;
   const auto fs = static_cast<double>(fs_hz_);
   record_len_ = static_cast<uint32_t>(kPeriodSeconds * fs);
-  for (std::size_t i = 0; i < kCandidatesHz.size(); i++) {
-    lag_[i] = static_cast<uint32_t>(
-        round_to_int(fs / static_cast<double>(kCandidatesHz[i])));
+  for (std::size_t i = 0; i < kCandidateDividers.size(); i++) {
+    const uint64_t num =
+        static_cast<uint64_t>(fs_hz_) * kCandidateDividers[i] + kCrystalHz / 2u;
+    lag_[i] = static_cast<uint32_t>(num / kCrystalHz);
   }
   cross_.fill(0.0);
   head_.fill(0.0);
   sum_ = 0.0;
   sumsq_ = 0.0;
   status_ = LcdStatus::kDetectingPeriod;
-  pattern_hz_ = 0u;
+  pattern_ = Rational{0u, 1u};
   autocorr_.fill(0.f);
   clipped_ = false;
 }
@@ -460,13 +465,62 @@ std::size_t LcdTiming::accumulate_period(const float *y,
  * (still intact, since only the record was written). The candidates are
  * tested highest first against 0.8, as lcd_period() does, so the first pass
  * wins. A 64 Hz pattern also correlates at 32 and 16 Hz, and taking the
- * highest picks its true period.
+ * highest picks its true period. The drive inverts every half frame, so a
+ * candidate at twice the true rate sees r close to -1 and never wins. When
+ * none passes, weak_pattern() may still accept an unambiguous one (see
+ * kWeakFloor).
  *
  * Stage 2 then begins at the first block boundary at or after N (block 4
  * for 0.5 s blocks and a 2 s record). The delay line is cleared and lent to
- * the tracker as its fold buffer (two folds of b = fs/f0: 6000 floats at
- * 48 kHz and 16 Hz).
+ * the tracker as its fold buffer (two folds of b, f0/fs = a/b reduced:
+ * 6750 floats at 48 kHz for 32768/1152 Hz).
  */
+namespace {
+
+/** @return {@code true} if lag {@code b} is a whole multiple (>= 1) of
+ * {@code a}, within 1 % (the lags are rounded to whole samples). */
+bool lag_multiple(uint32_t a, uint32_t b) noexcept {
+  if (a == 0u || b < a) {
+    return false;
+  }
+  const double q = static_cast<double>(b) / static_cast<double>(a);
+  return std::fabs(q - std::round(q)) <= 0.01 * q;
+}
+
+} // namespace
+
+/*
+ * The weak-pattern fallback (kWeakFloor): index of the accepted candidate,
+ * or the candidate count when there is none.
+ */
+std::size_t LcdTiming::weak_pattern() const noexcept {
+  const std::size_t none = autocorr_.size();
+  std::size_t best = 0u;
+  for (std::size_t i = 1u; i < autocorr_.size(); i++) {
+    if (autocorr_[i] > autocorr_[best]) {
+      best = i;
+    }
+  }
+  const double r_best = static_cast<double>(autocorr_[best]);
+  if (r_best < kWeakFloor) {
+    return none;
+  }
+  std::size_t win = best;
+  for (std::size_t i = 0u; i < best; i++) { /* highest rate first */
+    if (static_cast<double>(autocorr_[i]) >= kWeakRelated * r_best) {
+      win = i;
+      break;
+    }
+  }
+  for (std::size_t i = 0u; i < autocorr_.size(); i++) {
+    if (!lag_multiple(lag_[win], lag_[i]) &&
+        static_cast<double>(autocorr_[i]) >= kWeakMargin * r_best) {
+      return none;
+    }
+  }
+  return win;
+}
+
 void LcdTiming::decide_period() noexcept {
   const auto big_n = static_cast<double>(record_len_);
   const double m = sum_ / big_n;
@@ -481,21 +535,28 @@ void LcdTiming::decide_period() noexcept {
                          (big_n - static_cast<double>(lag)) * m * m;
     const double r = (r0 > 0.0) ? cross / r0 : 0.0;
     autocorr_[i] = static_cast<float>(r);
-    if (pattern_hz_ == 0u && r > kPeriodThreshold) {
-      pattern_hz_ = kCandidatesHz[i];
+    if (pattern_.num == 0u && r > kPeriodThreshold) {
+      pattern_ = Rational{kCrystalHz, kCandidateDividers[i]};
     }
   }
-  if (pattern_hz_ == 0u) {
+  if (pattern_.num == 0u) {
+    const std::size_t w = weak_pattern();
+    if (w < autocorr_.size()) {
+      pattern_ = Rational{kCrystalHz, kCandidateDividers[w]};
+    }
+  }
+  if (pattern_.num == 0u) {
     status_ = LcdStatus::kNoPattern;
     return;
   }
   const auto block_len =
       static_cast<uint32_t>(kBlockSeconds * static_cast<double>(fs_hz_));
   HarmonicPhaseTracker::Config cfg{};
-  cfg.f0 = Rational{pattern_hz_, 1u};
+  cfg.f0 = pattern_;
   cfg.fs_hz = fs_hz_;
   cfg.block_len = block_len;
   cfg.f_max_hz = kFMaxHz;
+  cfg.odd_only = true;
   cfg.origin = origin_;
   cfg.first_block = (record_len_ + block_len - 1u) / block_len;
   buf_.fill(0.f);
@@ -542,7 +603,10 @@ void LcdTiming::process(const int32_t *codes, std::size_t n) noexcept {
 LcdResult LcdTiming::result() const noexcept {
   LcdResult r{};
   r.status = status_;
-  r.pattern_hz = pattern_hz_;
+  r.pattern = pattern_;
+  r.pattern_hz = (pattern_.num == 0u)
+                     ? 0u
+                     : (pattern_.num + pattern_.den / 2u) / pattern_.den;
   r.autocorr = autocorr_;
   if (status_ == LcdStatus::kTracking) {
     r.rate = tracker_.result();

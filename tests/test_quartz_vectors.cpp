@@ -776,12 +776,21 @@ Row lcd_vector(const std::string &name, const std::string &wav,
                  res ? res->pattern_hz : 0u);
   row.ref = fnum(ref_rate) + " f0=" + fnum(ref_f0, "%.0f");
   row.truth = fnum(exp) + " f0=" + fnum(exp_f0, "%.0f");
-  std::printf("%s\n  status %s  autocorr 128/64/32/16: %.3f %.3f %.3f %.3f\n",
-              name.c_str(), res ? to_string(res->status) : "-",
-              res ? static_cast<double>(res->autocorr[0]) : 0.0,
-              res ? static_cast<double>(res->autocorr[1]) : 0.0,
-              res ? static_cast<double>(res->autocorr[2]) : 0.0,
-              res ? static_cast<double>(res->autocorr[3]) : 0.0);
+  /* r(L) of the candidate 32768/div Hz (dividers 256/512/1024/2048 are
+   * 128/64/32/16 Hz). */
+  const auto ac = [&res](uint32_t div) {
+    const auto &d = quartz::LcdTiming::kCandidateDividers;
+    for (std::size_t i = 0; res && i < d.size(); i++) {
+      if (d[i] == div) {
+        return static_cast<double>(res->autocorr[i]);
+      }
+    }
+    return 0.0;
+  };
+  std::printf(
+      "%s\n  status %s  autocorr 128/64/32/16 Hz: %.3f %.3f %.3f %.3f\n",
+      name.c_str(), res ? to_string(res->status) : "-", ac(256u), ac(512u),
+      ac(1024u), ac(2048u));
   if (pr) {
     std::printf("  harmonics");
     for (std::size_t i = 0; i < pr->harmonic_count; i++) {

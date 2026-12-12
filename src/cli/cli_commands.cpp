@@ -2768,11 +2768,17 @@ void helpDevice(void) {
   Serial.println(F("  The mode is saved to flash and kept across reboots."));
   Serial.println(F("  Changing it writes flash, so it is refused while a USB audio"));
   Serial.println(F("  stream is open (close the host's recording first)."));
+  Serial.println(F("  USB audio source (usbmic mode; RAM only, mechanical at boot,"));
+  Serial.println(F("  allowed while streaming):"));
+  Serial.println(F("    mechanical  the mechanical (beat) pickup"));
+  Serial.println(F("    motor       the quartz motor coil (inductive, via the MUX)"));
+  Serial.println(F("    lcd         the quartz LCD pickup (capacitive, RIGHT)"));
   Serial.println(F("  Examples:"));
   Serial.println(F("    device                  # status (also: device status)"));
   Serial.println(F("    device mode             # show the mode"));
   Serial.println(F("    device mode usbmic"));
   Serial.println(F("    device mode standalone"));
+  Serial.println(F("    device source motor     # stream the motor coil"));
   Serial.println(F("  See also: help run"));
 }
 
@@ -2801,8 +2807,27 @@ void cmdDevice(int argc, char **argv) {
     printHelp("device");
     return;
   }
+  if (equalsIgnoreCase(argv[1], "source")) {
+    usb_source_t src;
+    if (argc < 3) {
+      Serial.print(F("CLI: device usb_source="));
+      Serial.println(pickup_usb_source_name(pickup_usb_source()));
+      return;
+    }
+    if (!pickup_usb_source_from_name(argv[2], &src)) {
+      Serial.println(F("CLI: ERR usage: device source mechanical|motor|lcd"));
+      return;
+    }
+    if (!pickup_usb_source_set(src)) {
+      Serial.println(F("CLI: ERR this board cannot stream that source"));
+      return;
+    }
+    printDeviceStatus();
+    return;
+  }
   if (!equalsIgnoreCase(argv[1], "mode")) {
-    Serial.println(F("CLI: ERR usage: device [status|mode [usbmic|standalone]]"));
+    Serial.println(F("CLI: ERR usage: device [status|mode [usbmic|standalone]|"
+                     "source [mechanical|motor|lcd]]"));
     return;
   }
   if (argc < 3) {
@@ -2902,7 +2927,7 @@ static const CliCommand kCommands[] = {
      helpTimebase},
     {"device", "dev", cmdDevice,
      F("Mode: USB microphone or standalone timegrapher"),
-     F("device [status|mode [usbmic|standalone]]"), helpDevice},
+     F("device [status|mode [usbmic|standalone]|source <src>]"), helpDevice},
     {"run", nullptr, cmdRun,
      F("Start / stop capture + timing without a USB stream"),
      F("run [start|stop|status]"), helpRun},

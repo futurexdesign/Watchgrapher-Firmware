@@ -1000,7 +1000,15 @@ export type DeviceStreamState =
   | 'error';
 
 /**
- * Device mode / run-control status (getDevice, setDevice, start, stop).
+ * What the USB audio stream carries in usbMic mode: the mechanical pickup,
+ * the quartz motor coil (inductive, LEFT via the pickup MUX) or the quartz
+ * LCD pickup (capacitive, RIGHT).
+ */
+export type UsbSource = 'mechanical' | 'motor' | 'lcd';
+
+/**
+ * Device mode / run-control status (getDevice, setDevice, setUsbSource,
+ * start, stop).
  * Capture runs while `usbStreaming || runRequested`.
  */
 export interface DeviceStatus {
@@ -1016,6 +1024,13 @@ export interface DeviceStatus {
   streamState: DeviceStreamState;
   /** Flash holds this mode. */
   saved: boolean;
+  /**
+   * What the USB audio stream carries in usbMic mode (RAM only; boot is
+   * 'mechanical'). Absent from older firmware: treat as 'mechanical'.
+   */
+  usbSource?: UsbSource;
+  /** Sources this board can stream. Absent from older firmware: none can be chosen. */
+  usbSources?: UsbSource[];
 }
 
 /** Outcome of one beat in {@link DspBeat.status}. */
@@ -1334,6 +1349,7 @@ export type HidOp =
   | 'quartzRestart'
   | 'getDevice'
   | 'setDevice'
+  | 'setUsbSource'
   | 'start'
   | 'stop'
   | 'getBeats'
@@ -1499,6 +1515,16 @@ export interface HidGetDeviceRequest extends HidRequestBase {
 export interface HidSetDeviceRequest extends HidRequestBase {
   op: 'setDevice';
   mode: DeviceMode;
+}
+
+/**
+ * Selects what the USB audio stream carries in usbMic mode. RAM only, so it
+ * is allowed while the stream is open. Result: {@link DeviceStatus}.
+ * `badParam` if unknown or not in {@link DeviceStatus.usbSources}.
+ */
+export interface HidSetUsbSourceRequest extends HidRequestBase {
+  op: 'setUsbSource';
+  source: UsbSource;
 }
 
 /** Sets runRequested. Result: {@link DeviceStatus}. `badRequest` if the backend is unhealthy. */
@@ -1776,6 +1802,7 @@ export type HidRequest =
   | HidQuartzRestartRequest
   | HidGetDeviceRequest
   | HidSetDeviceRequest
+  | HidSetUsbSourceRequest
   | HidStartRequest
   | HidStopRequest
   | HidGetBeatsRequest
@@ -1936,6 +1963,7 @@ export interface HidResultMap {
   quartzRestart: DspQuartz;
   getDevice: DeviceStatus;
   setDevice: DeviceStatus;
+  setUsbSource: DeviceStatus;
   start: DeviceStatus;
   stop: DeviceStatus;
   getBeats: DspBeats | DspBeatsPacked;

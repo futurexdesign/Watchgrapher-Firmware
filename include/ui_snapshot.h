@@ -14,6 +14,7 @@
 
 #include "dsp_quartz_types.h"
 #include "dsp_types.h"
+#include "pickup_mux.h"
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -73,6 +74,7 @@ typedef struct {
   bool streaming;  /**< Host is recording or the device runs standalone (capture
                       + DSP). */
   bool standalone; /**< Device mode is STANDALONE (else USB mic). */
+  usb_source_t usb_source;    /**< What USB audio streams (USB mic mode). */
   ui_audio_level_t audio_in;  /**< Before the USB audio processing chain. */
   ui_audio_level_t audio_out; /**< After the USB audio processing chain. */
   bool timebase_ok; /**< Capture rate verified (see dsp_graph_set_timebase). */

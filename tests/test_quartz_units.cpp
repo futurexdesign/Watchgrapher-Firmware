@@ -1369,6 +1369,235 @@ std::vector<int32_t> synthetic_lcd(uint32_t pattern_hz, double ppm,
   return x;
 }
 
+/**
+ * Multiplexed (1/commons-duty) drive: 2·commons slots per frame, commons-1
+ * spikes per half frame (at the slot boundaries inside it), the sign
+ * inverting each half frame. As seen on the bench: a Casio, 2026-12-09, 1/3
+ * duty, frame 32768/1152 = 28.44 Hz (six slots of 32768/192 Hz); a G-Shock,
+ * 2026-12-10, 1/5 duty, frame 32768/1280 = 25.6 Hz (ten slots of
+ * 32768/128 Hz). Same band-limited spikes, noise and hum as synthetic_lcd().
+ * {@code weights} (commons-1 entries, default all 1) scales the spikes of
+ * each half frame: on a real watch each slot's spike depends on which
+ * segments switch there, so equal spikes are self-similar at lags a real
+ * pattern is not.
+ */
+std::vector<int32_t>
+synthetic_lcd_multiplexed(uint32_t divider, uint32_t commons, double ppm,
+                          double seconds,
+                          const std::vector<double> &weights = {}) {
+  constexpr double kFs = 48000.0;
+  std::vector<double> y(static_cast<std::size_t>(seconds * kFs), 0.0);
+  const double frame = divider / (32768.0 * (1.0 + 1e-6 * ppm));
+  const double slot = frame / (2.0 * commons);
+  constexpr double kSigma = 50e-6;
+  for (int h = 0;; h++) {
+    const double t_half = 0.0123 + h * 0.5 * frame;
+    if (t_half >= seconds) {
+      break;
+    }
+    const double s = (h & 1) ? 1.0 : -1.0;
+    for (uint32_t k = 1; k < commons; k++) {
+      const double wk = weights.empty() ? 1.0 : weights[k - 1u];
+      const double te = t_half + k * slot;
+      const auto nc = static_cast<long>(std::lround(te * kFs));
+      for (long n = nc - 24; n <= nc + 24; n++) {
+        if (n >= 0 && static_cast<std::size_t>(n) < y.size()) {
+          const double u = (static_cast<double>(n) / kFs - te) / kSigma;
+          y[static_cast<std::size_t>(n)] +=
+              s * wk * 1e6 * std::exp(-0.5 * u * u);
+        }
+      }
+    }
+  }
+  Noise rng(11u);
+  std::vector<int32_t> x(y.size());
+  for (std::size_t n = 0; n < y.size(); n++) {
+    x[n] = static_cast<int32_t>(std::lround(
+        y[n] + 300.0 * rng.next() + 5000.0 * std::sin(2 * kPi * 60 * n / kFs)));
+  }
+  return x;
+}
+
+/**
+ * Non-power-of-two frames: 1/3 duty at 32768/1152 (the bench Casio) and
+ * 32768/768; 1/5 duty at 32768/1280 (the bench G-Shock), 32768/640 and
+ * 32768/320.
+ */
+void test_lcd_crystal_dividers() {
+  std::printf("LCD pipeline: multiplexed frames at 32768/N Hz, N not 2^k\n");
+  static quartz::LcdTiming lt;
+  struct Case {
+    uint32_t divider;
+    uint32_t commons;
+  };
+  for (const Case c : {Case{1152u, 3u}, Case{768u, 3u}, Case{1280u, 5u},
+                       Case{640u, 5u}, Case{320u, 5u}}) {
+    const uint32_t div = c.divider;
+    const auto x = synthetic_lcd_multiplexed(div, c.commons, 3.0, 20.0);
+    check(lt.configure(48000u), "configure");
+    for (std::size_t i = 0; i < x.size(); i += 240u) {
+      lt.process(&x[i], std::min<std::size_t>(240u, x.size() - i));
+    }
+    const auto r = lt.result();
+    char what[80];
+    std::snprintf(what, sizeof what, "pattern 32768/%u Hz detected", div);
+    check(r.pattern.num == 32768u && r.pattern.den == div &&
+              r.status == quartz::LcdStatus::kTracking,
+          what);
+    std::printf("    pattern %u/%u (%u Hz shown), status %s\n", r.pattern.num,
+                r.pattern.den, r.pattern_hz, quartz::to_string(r.status));
+    if (r.rate) {
+      std::snprintf(what, sizeof what, "32768/%u Hz frame, +3 ppm (s/d)", div);
+      near(r.rate->rate_s_per_day, 0.2592, 0.002, what);
+    } else {
+      check(false, "LCD rate available");
+    }
+  }
+}
+
+/**
+ * Interference on an even harmonic (the bench G-Shock, 2026-12-10): a
+ * ~462 Hz component on k = 18 of 25.6 Hz, fading over the first seconds,
+ * outranked every odd harmonic on the block the harmonics are chosen on.
+ * The drive has no even harmonics, so ranking odd k only must ignore it.
+ */
+void test_lcd_even_interference() {
+  std::printf("LCD pipeline: fading interference on an even harmonic\n");
+  static quartz::LcdTiming lt;
+  auto x = synthetic_lcd_multiplexed(1280u, 5u, 3.0, 20.0);
+  constexpr double kFs = 48000.0;
+  for (std::size_t n = 0; n < x.size(); n++) {
+    const double t = static_cast<double>(n) / kFs;
+    x[n] += static_cast<int32_t>(
+        std::lround(3e5 * std::exp(-t / 4.0) * std::sin(2 * kPi * 462.36 * t)));
+  }
+  check(lt.configure(48000u), "configure");
+  for (std::size_t i = 0; i < x.size(); i += 240u) {
+    lt.process(&x[i], std::min<std::size_t>(240u, x.size() - i));
+  }
+  const auto r = lt.result();
+  check(r.pattern.den == 1280u, "pattern 32768/1280 Hz detected");
+  if (r.rate) {
+    bool odd = r.rate->harmonic_count > 0u;
+    std::printf("    harmonics");
+    for (std::size_t i = 0; i < r.rate->harmonic_count; i++) {
+      std::printf(" %u", r.rate->harmonics[i]);
+      odd = odd && (r.rate->harmonics[i] % 2u) == 1u;
+    }
+    std::printf("\n");
+    check(odd, "only odd harmonics tracked");
+    near(r.rate->rate_s_per_day, 0.2592, 0.002,
+         "32768/1280 Hz frame with interference, +3 ppm (s/d)");
+  } else {
+    check(false, "LCD rate available");
+  }
+}
+
+/**
+ * Mains harmonics (60.01 Hz × 5, 7, 9, 13, as on the bench G-Shock
+ * recording, 2026-12-10), amplitude {@code amp} codes each, plus noise.
+ * At 3e4 against the weighted 1/5-duty pattern below, r at the true lag
+ * falls to about 0.77: under the strong threshold, inside the fallback.
+ */
+std::vector<int32_t> lcd_hum(double amp, std::size_t n) {
+  constexpr double kFs = 48000.0;
+  Noise rng(23u);
+  std::vector<int32_t> x(n);
+  for (std::size_t i = 0; i < n; i++) {
+    const double t = static_cast<double>(i) / kFs;
+    double v = 3000.0 * rng.next();
+    for (int m : {5, 7, 9, 13}) {
+      v += amp * std::sin(2 * kPi * 60.01 * m * t + m);
+    }
+    x[i] = static_cast<int32_t>(std::lround(v));
+  }
+  return x;
+}
+
+/** @return Index of divider {@code div} in the candidate list. */
+std::size_t lcd_candidate_index(uint32_t div) {
+  const auto &d = quartz::LcdTiming::kCandidateDividers;
+  for (std::size_t i = 0; i < d.size(); i++) {
+    if (d[i] == div) {
+      return i;
+    }
+  }
+  return d.size();
+}
+
+/**
+ * Weak-pattern fallback: a pattern under hum strong enough that no
+ * candidate reaches 0.8 is still found when it is unambiguous; hum alone
+ * and a single tone are not taken for a pattern.
+ */
+void test_lcd_weak_pattern() {
+  std::printf("LCD pipeline: weak pattern under hum, and hum alone\n");
+  static quartz::LcdTiming lt;
+  const auto run = [](const std::vector<int32_t> &x) {
+    check(lt.configure(48000u), "configure");
+    for (std::size_t i = 0; i < x.size(); i += 240u) {
+      lt.process(&x[i], std::min<std::size_t>(240u, x.size() - i));
+    }
+    return lt.result();
+  };
+  {
+    auto x =
+        synthetic_lcd_multiplexed(1280u, 5u, 3.0, 20.0, {1.0, -0.35, 0.6, 0.2});
+    const auto hum = lcd_hum(3e4, x.size());
+    for (std::size_t i = 0; i < x.size(); i++) {
+      x[i] += hum[i];
+    }
+    const auto r = run(x);
+    const double r1280 =
+        static_cast<double>(r.autocorr[lcd_candidate_index(1280u)]);
+    std::printf("    r(32768/1280) = %.3f, pattern %u/%u, status %s\n", r1280,
+                r.pattern.num, r.pattern.den, quartz::to_string(r.status));
+    check(r1280 < quartz::LcdTiming::kPeriodThreshold &&
+              r1280 >= quartz::LcdTiming::kWeakFloor,
+          "the hum puts r between the weak floor and 0.8");
+    check(r.pattern.den == 1280u && r.status == quartz::LcdStatus::kTracking,
+          "weak pattern 32768/1280 Hz detected");
+    if (r.rate) {
+      std::printf("    harmonics");
+      for (std::size_t i = 0; i < r.rate->harmonic_count; i++) {
+        std::printf(" %u", r.rate->harmonics[i]);
+      }
+      std::printf("\n");
+      /* Looser than the clean cases: the 540.09 Hz hum line is 2.5 Hz from
+       * k = 21 (537.6 Hz), inside a 0.5 s block's resolution, and its
+       * leakage both inflates k = 21 in the ranking and bends its phase
+       * (about +0.02 s/d here). The bench recordings, with and without
+       * hum, agreed within 0.03 s/d. */
+      near(r.rate->rate_s_per_day, 0.2592, 0.05,
+           "weak 32768/1280 Hz frame under hum, +3 ppm (s/d)");
+    } else {
+      check(false, "LCD rate available");
+    }
+  }
+  {
+    const auto r = run(lcd_hum(3e4, 48000u * 3u));
+    check(r.status == quartz::LcdStatus::kNoPattern, "hum alone: no pattern");
+  }
+  {
+    std::vector<int32_t> x(48000u * 3u);
+    for (std::size_t i = 0; i < x.size(); i++) {
+      x[i] = static_cast<int32_t>(
+          std::lround(2e5 * std::sin(2 * kPi * 438.85 * i / 48000.0)));
+    }
+    /* 438.85 Hz: r peaks at about 0.63, below the strong threshold, so
+     * this exercises the fallback's margin test. */
+    const auto r = run(x);
+    float r_max = -1.f;
+    for (const float v : r.autocorr) {
+      r_max = std::max(r_max, v);
+    }
+    check(r_max < quartz::LcdTiming::kPeriodThreshold &&
+              r_max >= quartz::LcdTiming::kWeakFloor,
+          "the tone's best r lies in the fallback's range");
+    check(r.status == quartz::LcdStatus::kNoPattern, "single tone: no pattern");
+  }
+}
+
 void test_lcd_candidates() {
   std::printf("LCD pipeline: 128 and 16 Hz patterns (not in the vectors)\n");
   static quartz::LcdTiming lt;
@@ -1525,6 +1754,9 @@ int main() {
   test_motor_block_invariance();
   test_tone_unwrap();
   test_lcd_candidates();
+  test_lcd_crystal_dividers();
+  test_lcd_even_interference();
+  test_lcd_weak_pattern();
   test_variant_cycle();
   test_ppm();
   std::printf("\n%s: %d failure(s)\n", g_failures == 0 ? "PASS" : "FAIL",

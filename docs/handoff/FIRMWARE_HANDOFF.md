@@ -43,7 +43,7 @@ watch ──► L1 sense coil (inductive) ─► ×11 / ×1 preamp ─► OUT_IN
 |---|---|---|---|---|
 | Analog quartz (stepper motor) | Coil drive pulse, every 1–60 s | LEFT | Pulse leading edge | Event timestamps, regression (§4) |
 | Analog quartz with inhibition | Same, plus periodic jumps of ≥61 µs | LEFT | Same | Segmented regression (§5) |
-| LCD digital | Segment/backplane drive transitions | RIGHT | 16–128 Hz periodic spike pattern | Harmonic phase slope (§6) |
+| LCD digital | Segment/backplane drive transitions | RIGHT | 14–128 Hz (32768/N) periodic spike pattern | Harmonic phase slope (§6) |
 | Plastic-cased quartz | 32 768 Hz crystal field | RIGHT, fs = 96 kHz, JP2 bridged | Tone | Complex demodulation (§7) |
 | Tuning fork (Accutron and similar) | Fork drive | LEFT | 300–720 Hz tone | Complex demodulation (§7) |
 
@@ -117,7 +117,7 @@ The two numbers to report are:
 | Parameter | Value |
 |---|---|
 | Waveform | One spike per electrode transition (a differentiated square wave), decaying in about 1 ms |
-| Pattern repeats at | 64 Hz for static drive. Typically 32 Hz for multiplexed drive. Candidates: 16, 32, 64, 128 Hz |
+| Pattern repeats at | 64 Hz for static drive. Multiplexed drive is NOT always a power of two: a Casio measured 2026-12-09 (1/3 duty) frames at 32768/1152 = 28.44 Hz, slots at 32768/192 Hz; a G-Shock measured 2026-12-10 (1/5 duty) frames at 32768/1280 = 25.6 Hz, ten slots at 32768/128 Hz. Candidates: 32768/N for N = 256, 288, 320, 384, 512, 576, 640, 768, 1024, 1152, 1280, 1536, 2048, 2304 (128 down to 14.2 Hz) |
 | Coupling | 0.05 pF weak, 0.2 pF typical, 0.5 pF strong |
 | Spike peak (JP2 open) | ≈150 k codes at 0.05 pF static; ≈1.3 M codes at 0.5 pF static; ≈190 k codes multiplexed at 0.2 pF |
 | Inhibition | Not visible. The LCD runs from the divider before the trimming. The LCD rate is the oscillator rate |
@@ -207,9 +207,14 @@ Reference: `lcd_rate`, `lcd_period`, `harmonic_phase_rate`.
 
 ```
 y = HPF(x, 400 Hz)
-pattern rate f0 = the highest of {128, 64, 32, 16} Hz where the normalised
-                  autocorrelation at lag fs/f0 exceeds 0.8 (2 s of data)
-pick harmonics k (k*f0 <= 2.5 kHz): the 4 strongest bins of a Hann-windowed FFT
+pattern rate f0 = the highest of 32768/N Hz, N in {256, 288, 320, 384, 512, 576,
+                  640, 768, 1024, 1152, 1280, 1536, 2048, 2304}, where the normalised
+                  autocorrelation at lag fs/f0 exceeds 0.8 (2 s of data);
+                  if none does: the highest candidate within 0.8 of the best r,
+                  provided best r >= 0.35 and every candidate whose lag is not a
+                  whole multiple of the winner's has r < 0.5 * best r
+pick harmonics k (k odd, k*f0 <= 2.5 kHz): the 4 strongest bins of a Hann-windowed FFT
+  (odd only: the drive inverts each half frame, so even bins hold only interference)
 for each 0.5 s block b:
     for each chosen k:  Z[b,k] = Goertzel/single-bin DFT of the Hann-windowed block at k*f0,
                        with the phase referenced to absolute sample time
