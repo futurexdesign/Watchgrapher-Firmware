@@ -23,16 +23,18 @@ static bool g_ok;
 static uint32_t g_ready_ms;
 
 bool pcm1808_clock_start(void) {
-  diag_counters_t *d = diagnostics_get();
+  auto *d = diagnostics_get();
 
   uint32_t sys_hz = clock_get_hz(clk_sys);
   uint32_t usb_hz = clock_get_hz(clk_usb);
+  d->pcm1808_clk_sys_hz = sys_hz;
+  d->pcm1808_clk_usb_hz = usb_hz;
   g_ok = (sys_hz == PCM1808_EXPECT_SYS_HZ) && (usb_hz == PCM1808_EXPECT_USB_HZ);
   d->pcm1808_clock_config_ok = g_ok ? 1u : 0u;
   d->pcm1808_mclk_nominal_hz = PCM1808_MCLK_NOMINAL_HZ;
 
   if (!g_ok) {
-    /* Fail-fast diagnostic: do not reprogram PLL_SYS at runtime. */
+    /* Fail-fast: wrong F_CPU leaves GP21 silent (need board_build.f_cpu=150M). */
     g_started = false;
     return false;
   }
@@ -44,7 +46,7 @@ bool pcm1808_clock_start(void) {
    * 150e6 / 12.20703125 ≈ 12.288000 MHz average. Edge jitter is expected.
    */
   clock_gpio_init_int_frac16(
-      (uint)PCM1808_MCLK_GPIO,
+      static_cast<uint>(PCM1808_MCLK_GPIO),
       CLOCKS_CLK_GPOUT0_CTRL_AUXSRC_VALUE_CLKSRC_PLL_SYS,
       12u,
       0x3500u);
@@ -60,8 +62,8 @@ void pcm1808_clock_stop(void) {
     return;
   }
   clock_stop(clk_gpout0);
-  gpio_set_function((uint)PCM1808_MCLK_GPIO, GPIO_FUNC_SIO);
-  gpio_set_dir((uint)PCM1808_MCLK_GPIO, GPIO_IN);
+  gpio_set_function(static_cast<uint>(PCM1808_MCLK_GPIO), GPIO_FUNC_SIO);
+  gpio_set_dir(static_cast<uint>(PCM1808_MCLK_GPIO), GPIO_IN);
   g_started = false;
 }
 

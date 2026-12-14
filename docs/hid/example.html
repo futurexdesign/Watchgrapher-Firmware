@@ -1,0 +1,2571 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Timegrapher WebHID Control</title>
+  <style>
+    :root {
+      --bg: #0f1216;
+      --panel: #171b22;
+      --panel2: #1e2430;
+      --border: #2a3340;
+      --text: #e6ebf2;
+      --muted: #8b97a8;
+      --accent: #3d9a78;
+      --accent2: #c4a35a;
+      --danger: #c45c5c;
+      --ok: #5cad6e;
+      --mono: "IBM Plex Mono", "SF Mono", Menlo, Consolas, monospace;
+      --sans: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--sans);
+      background: radial-gradient(1200px 600px at 10% -10%, #1a2433 0%, var(--bg) 55%);
+      color: var(--text);
+      min-height: 100vh;
+    }
+    header {
+      display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: center;
+      justify-content: space-between;
+      padding: 1rem 1.25rem;
+      border-bottom: 1px solid var(--border);
+      background: rgba(15, 18, 22, 0.9);
+      position: sticky; top: 0; z-index: 5;
+      backdrop-filter: blur(8px);
+    }
+    header h1 { margin: 0; font-size: 1.05rem; letter-spacing: 0.02em; font-weight: 600; }
+    header .meta { color: var(--muted); font-size: 0.8rem; font-family: var(--mono); }
+    .dot { display: inline-block; width: 0.55rem; height: 0.55rem; border-radius: 50%; margin-right: 0.35rem; background: var(--danger); }
+    .dot.on { background: var(--ok); box-shadow: 0 0 0 3px rgba(92, 173, 110, 0.2); }
+    main {
+      display: flex;
+      flex-direction: column;
+      gap: 1rem;
+      padding: 1rem 1.25rem 2rem;
+      max-width: 1400px;
+      margin: 0 auto;
+    }
+    .top-row {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 1rem;
+    }
+    .body-row {
+      display: grid;
+      grid-template-columns: 1.15fr 0.85fr;
+      gap: 1rem;
+    }
+    @media (max-width: 980px) {
+      .top-row, .body-row { grid-template-columns: 1fr; }
+    }
+    .beat-hero .kv div { padding: 0.35rem 0; }
+    .beat-hero .vph {
+      font-family: var(--mono);
+      font-size: 1.65rem;
+      font-weight: 600;
+      letter-spacing: 0.02em;
+      margin: 0.15rem 0 0.55rem;
+    }
+    .beat-hero .vph .nearest { color: var(--muted); font-size: 0.95rem; font-weight: 500; }
+    .panel {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.85rem 1rem;
+    }
+    .panel h2 {
+      margin: 0 0 0.75rem;
+      font-size: 0.78rem;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--muted);
+      font-weight: 600;
+    }
+    .toolbar { display: flex; flex-wrap: wrap; gap: 0.4rem; align-items: center; }
+    button, .btn {
+      font: inherit; font-size: 0.82rem;
+      padding: 0.4rem 0.65rem;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--panel2);
+      color: var(--text);
+      cursor: pointer;
+    }
+    button:hover:not(:disabled) { border-color: var(--accent); }
+    button:disabled { opacity: 0.4; cursor: not-allowed; }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #04140e; font-weight: 600; }
+    button.warn { border-color: var(--accent2); color: var(--accent2); }
+    button.danger { border-color: var(--danger); color: #f0b4b4; }
+    .stack { display: flex; flex-direction: column; gap: 1rem; }
+    .grid-blocks {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+      gap: 0.6rem;
+    }
+    .block {
+      background: var(--panel2);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 0.65rem 0.7rem;
+    }
+    .block.on { border-color: rgba(61, 154, 120, 0.55); }
+    .block.process { border-left: 3px solid var(--accent2); }
+    .block.analysis { border-left: 3px solid var(--accent); }
+    .block-head {
+      display: flex; justify-content: space-between; align-items: center; gap: 0.5rem;
+      margin-bottom: 0.45rem;
+    }
+    .block-name { font-family: var(--mono); font-size: 0.82rem; }
+    .tag {
+      font-size: 0.65rem; text-transform: uppercase; letter-spacing: 0.06em;
+      color: var(--muted); border: 1px solid var(--border); padding: 0.1rem 0.35rem; border-radius: 999px;
+    }
+    label.toggle {
+      display: inline-flex; align-items: center; gap: 0.35rem;
+      font-size: 0.75rem; color: var(--muted); cursor: pointer; user-select: none;
+    }
+    .params { display: grid; gap: 0.35rem; }
+    .param {
+      display: grid; grid-template-columns: 1fr auto; gap: 0.35rem; align-items: center;
+      font-size: 0.75rem; color: var(--muted);
+    }
+    .param input, .param select {
+      width: 5.5rem; font: inherit; font-family: var(--mono); font-size: 0.75rem;
+      background: var(--bg); color: var(--text); border: 1px solid var(--border);
+      border-radius: 4px; padding: 0.2rem 0.35rem;
+    }
+    .kv {
+      display: grid; grid-template-columns: 1fr 1fr; gap: 0.35rem 0.75rem;
+      font-family: var(--mono); font-size: 0.75rem;
+    }
+    .kv div { display: flex; justify-content: space-between; gap: 0.5rem; padding: 0.2rem 0; border-bottom: 1px dashed rgba(42,51,64,0.7); }
+    .kv span:first-child { color: var(--muted); }
+    .kv .warn { color: var(--accent2); }
+    .kv .bad { color: var(--danger); }
+    .kv .good { color: var(--ok); }
+    table {
+      width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 0.7rem;
+    }
+    th, td { text-align: left; padding: 0.28rem 0.35rem; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 500; }
+    .scroll { max-height: 12rem; overflow: auto; }
+    #log, #probeOut {
+      margin: 0; min-height: 10rem; max-height: 18rem; overflow: auto;
+      background: #0a0c10; color: #c5ced9; border: 1px solid var(--border);
+      border-radius: 6px; padding: 0.6rem; font-family: var(--mono); font-size: 0.7rem;
+      white-space: pre-wrap; word-break: break-word;
+    }
+    .sub-grid {
+      display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+      gap: 0.5rem; margin-bottom: 0.6rem;
+    }
+    .sub-grid label { display: flex; flex-direction: column; gap: 0.2rem; font-size: 0.72rem; color: var(--muted); }
+    .sub-grid input[type="number"] {
+      font-family: var(--mono); background: var(--bg); color: var(--text);
+      border: 1px solid var(--border); border-radius: 4px; padding: 0.3rem 0.4rem;
+    }
+    .bypass-row {
+      display: flex; flex-wrap: wrap; gap: 0.6rem; align-items: center;
+      margin-bottom: 0.75rem; padding: 0.55rem 0.65rem;
+      background: var(--panel2); border-radius: 6px; border: 1px solid var(--border);
+    }
+    .hint { color: var(--muted); font-size: 0.75rem; margin: 0.35rem 0 0; }
+    .tabs { display: flex; gap: 0.25rem; margin-bottom: 0.6rem; flex-wrap: wrap; }
+    .tabs button.active { background: var(--accent); border-color: var(--accent); color: #04140e; font-weight: 600; }
+    .hidden { display: none !important; }
+    .cal-progress {
+      height: 0.35rem; background: var(--panel2); border: 1px solid var(--border);
+      border-radius: 999px; overflow: hidden; margin: 0.5rem 0;
+    }
+    .cal-progress > div { height: 100%; width: 0%; background: var(--accent); transition: width 0.4s; }
+    .cal-result {
+      font-family: var(--mono); font-size: 1.1rem; font-weight: 600; margin: 0.35rem 0;
+    }
+    .cal-result .sub { color: var(--muted); font-size: 0.78rem; font-weight: 500; }
+    .tb-manual { display: flex; gap: 0.4rem; align-items: center; flex-wrap: wrap; margin-top: 0.6rem; }
+    .tb-manual input {
+      width: 6.5rem; font-family: var(--mono); font-size: 0.8rem; background: var(--bg); color: var(--text);
+      border: 1px solid var(--border); border-radius: 4px; padding: 0.3rem 0.4rem;
+    }
+    .hint.warn { color: var(--accent2); }
+    .hint.bad { color: var(--danger); }
+    .hint.good { color: var(--ok); }
+    .hint a { color: var(--accent); }
+    /* Mechanical vs quartz: the panel of the inactive mode is dimmed (still usable). */
+    .dim { opacity: 0.5; transition: opacity 0.2s; }
+    .dim:hover, .dim:focus-within { opacity: 0.85; }
+    .q-controls {
+      display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+      gap: 0.5rem; margin-bottom: 0.6rem;
+    }
+    .q-controls label { display: flex; flex-direction: column; gap: 0.2rem; font-size: 0.72rem; color: var(--muted); }
+    .q-controls select, .q-controls input {
+      font: inherit; font-family: var(--mono); font-size: 0.78rem; background: var(--bg); color: var(--text);
+      border: 1px solid var(--border); border-radius: 4px; padding: 0.3rem 0.4rem; min-width: 0;
+    }
+    .q-hero { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.4rem 0.75rem; margin: 0.35rem 0 0.2rem; }
+    .q-rate { font-family: var(--mono); font-size: 2rem; font-weight: 600; letter-spacing: 0.01em; }
+    .q-rate .unit { color: var(--muted); font-size: 0.95rem; font-weight: 500; }
+    .q-rate.uncal { color: var(--accent2); }
+    .q-sub { color: var(--muted); font-size: 0.75rem; }
+    .q-progress { display: flex; align-items: center; gap: 0.6rem; margin: 0.45rem 0 0.1rem; font-size: 0.8rem; color: var(--muted); }
+    .q-bar { flex: 0 0 9rem; height: 0.4rem; border: 1px solid rgba(42,51,64,0.9); border-radius: 0.2rem; overflow: hidden; }
+    .q-bar > div { height: 100%; width: 0; background: var(--ok); opacity: 0.7; transition: width 0.4s linear; }
+    .kv .sect { color: var(--muted); font-size: 0.7rem; text-transform: uppercase; letter-spacing: 0.06em; border-bottom: none; padding-top: 0.5rem; }
+    tr.prev-run td { opacity: 0.45; }
+    .badge {
+      font-size: 0.68rem; text-transform: uppercase; letter-spacing: 0.06em; font-weight: 600;
+      padding: 0.15rem 0.5rem; border-radius: 999px; border: 1px solid var(--border); color: var(--muted);
+    }
+    .badge.good { color: var(--ok); border-color: rgba(92, 173, 110, 0.6); }
+    .badge.warn { color: var(--accent2); border-color: rgba(196, 163, 90, 0.6); }
+    .badge.bad { color: var(--danger); border-color: rgba(196, 92, 92, 0.6); }
+    .q-status { font-size: 0.85rem; margin: 0.35rem 0; }
+    .q-status.warn { color: var(--accent2); }
+    .q-status.good { color: var(--ok); }
+    .q-cols { display: grid; grid-template-columns: 1.2fr 0.8fr; gap: 1rem; margin-top: 0.6rem; }
+    @media (max-width: 980px) { .q-cols { grid-template-columns: 1fr; } }
+    .q-cols h3 { margin: 0 0 0.4rem; font-size: 0.72rem; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; }
+    .scroll-x { overflow-x: auto; }
+    #qKv span:last-child { overflow-wrap: anywhere; text-align: right; }
+    @media (max-width: 560px) {
+      #qKv { grid-template-columns: 1fr; }
+      .q-rate { font-size: 1.6rem; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>Timegrapher WebHID</h1>
+      <div class="meta">Usage Page 0xFFA0 · Usage 0x0001 · localhost / HTTPS</div>
+    </div>
+    <div class="toolbar">
+      <span id="connLabel"><span class="dot" id="connDot"></span>disconnected</span>
+      <select id="transportSel" title="Transport">
+        <option value="hid">USB (WebHID)</option>
+        <option value="ble">Bluetooth (Web Bluetooth)</option>
+      </select>
+      <button id="btnConnect" class="primary">Connect</button>
+      <button id="btnDisconnect" disabled>Disconnect</button>
+      <button id="btnHello" disabled>hello</button>
+      <button id="btnPing" disabled>ping</button>
+      <button id="btnRefresh" disabled>Refresh all</button>
+    </div>
+  </header>
+
+  <main>
+    <div class="top-row">
+      <section class="panel">
+        <h2>Device</h2>
+        <div class="kv" id="deviceKv">
+          <div><span>fw</span><span id="dFw">—</span></div>
+          <div><span>board</span><span id="dBoard">—</span></div>
+          <div><span>source</span><span id="dSource">—</span></div>
+          <div><span>vid:pid</span><span id="dVidPid">—</span></div>
+          <div><span>uptime</span><span id="dUptime">—</span></div>
+          <div><span>caps</span><span id="dCaps">—</span></div>
+          <div><span>link</span><span id="dLink">—</span></div>
+          <div><span>control</span><span id="dControl">—</span></div>
+        </div>
+      </section>
+
+      <section class="panel" id="modePanel">
+        <h2>Device mode</h2>
+        <div class="kv" id="modeKv">
+          <div><span>mode</span><span id="mMode">—</span></div>
+          <div><span>running</span><span id="mRunning">—</span></div>
+          <div><span>run requested</span><span id="mRunReq">—</span></div>
+          <div><span>USB streaming</span><span id="mUsb">—</span></div>
+          <div><span>stream state</span><span id="mStream">—</span></div>
+          <div><span>mode saved</span><span id="mSaved">—</span></div>
+        </div>
+        <div class="toolbar">
+          <button id="btnGetDevice" disabled>getDevice</button>
+          <select id="modeSel" disabled>
+            <option value="usbMic">usbMic</option>
+            <option value="standalone">standalone</option>
+          </select>
+          <button id="btnSetDevice" disabled class="warn">setDevice</button>
+          <button id="btnStart" disabled class="primary">start</button>
+          <button id="btnStop" disabled>stop</button>
+        </div>
+        <div class="toolbar">
+          <button id="btnGetBeats" disabled>getBeats</button>
+          <button id="btnGetGps" disabled>getGps</button>
+          <button id="btnGetTbLog" disabled>getTimebaseLog</button>
+        </div>
+        <p class="hint">Results are dumped to the log. setDevice writes flash and is refused (<code>busy</code>) while the USB audio stream is open; <code>stop</code> leaves <code>running</code> true while a stream is open.</p>
+      </section>
+
+      <section class="panel beat-hero" id="beatPanel">
+        <h2>Beat / timing</h2>
+        <div class="toolbar" style="margin-bottom:0.45rem">
+          <button id="btnBeat" disabled>getBeat</button>
+          <button id="btnLink" disabled title="Link status and BLE counters (getLink), printed to the log">getLink</button>
+          <label title="Integration time of the averaged rate / beat error / amplitude (beatRate.avgS); also used by the OLED">average
+            <select id="avgS" disabled>
+              <option value="1">1 s</option><option value="2">2 s</option>
+              <option value="5">5 s</option><option value="10" selected>10 s</option>
+              <option value="20">20 s</option><option value="30">30 s</option>
+              <option value="60">60 s</option>
+            </select></label>
+        </div>
+        <div class="vph" id="beatVph">— <span class="nearest" id="beatNearest"></span></div>
+        <div class="kv" id="beatKv"></div>
+      </section>
+    </div>
+
+    <section class="panel" id="quartzPanel">
+      <h2>Quartz timing</h2>
+      <p class="hint warn hidden" id="qUnsupported">This firmware build has no quartz engine (it needs the PCM1808
+        audio source); only mechanical timing is available.</p>
+      <div class="q-controls">
+        <label>mode
+          <select id="qMode" disabled>
+            <option value="mechanical">mechanical</option>
+            <option value="motor">motor (stepper)</option>
+            <option value="lcd">LCD</option>
+            <option value="fork">tuning fork</option>
+          </select></label>
+        <label class="q-motor" title="Motor gate: the measurement freezes when it is reached">gate
+          <select id="qGate" disabled>
+            <option value="10">10 s</option>
+            <option value="60">60 s</option>
+            <option value="0">until 2 events</option>
+            <option value="custom">custom…</option>
+          </select></label>
+        <label class="q-motor" title="What happens when the gate is reached">run
+          <select id="qRun" disabled>
+            <option value="repeat">repeat (free-running)</option>
+            <option value="continuous">continuous (never stop)</option>
+            <option value="single">single (freeze)</option>
+          </select></label>
+        <label class="q-motor hidden" id="qGateCustomWrap">custom gate (s, 3..960)
+          <input type="number" id="qGateCustom" min="3" max="960" step="1" value="120" disabled /></label>
+        <label class="q-fork">fork frequency
+          <select id="qForkHz" disabled>
+            <option value="300">300 Hz</option>
+            <option value="341.333">341.33 Hz</option>
+            <option value="360">360 Hz</option>
+            <option value="480">480 Hz</option>
+            <option value="720">720 Hz</option>
+          </select></label>
+        <label class="q-motor" title="Leading-edge timestamp method (handoff §4)">timestamp
+          <select id="qTs" disabled>
+            <option value="threshold">threshold (50 %)</option>
+            <option value="xcorr">cross-correlation</option>
+          </select></label>
+        <label class="q-motor" title="Detection threshold in noise sigmas">kSigma (4..20)
+          <input type="number" id="qKSigma" min="4" max="20" step="0.5" value="8" disabled /></label>
+      </div>
+      <div class="toolbar">
+        <button id="btnQRestart" disabled class="warn">Restart measurement</button>
+        <button id="btnQRefresh" disabled>getQuartz</button>
+        <label class="toggle" title="Polls getQuartz (and getQuartzPulses in motor mode) once a second; not needed with a quartzHz subscription">
+          <input type="checkbox" id="qPoll" disabled /> poll 1 s</label>
+      </div>
+
+      <div id="qBody">
+        <div class="q-hero">
+          <div class="q-rate" id="qRate">— <span class="unit">s/d</span></div>
+          <span class="badge" id="qBadge">idle</span>
+        </div>
+        <div class="q-sub" id="qRateLabel">+ = gaining · − = losing</div>
+        <div class="q-progress q-motor hidden" id="qProgressWrap">
+          <div class="q-bar"><div id="qProgressBar"></div></div>
+          <span id="qProgress"></span>
+        </div>
+        <p class="hint bad hidden" id="qUncal"><strong>UNCALIBRATED</strong>: the board clock has no timebase
+          correction, so rates can be off by up to ±1.7 s/d (±20 ppm). Calibrate in the
+          <a href="#timebasePanel">Timebase calibration</a> panel.</p>
+        <p class="q-status" id="qStatus"></p>
+        <div class="toolbar hidden" id="qLongerGate" style="margin-bottom:0.4rem">
+          <span class="hint" style="margin:0">Longer gate:</span>
+          <button type="button" data-gate="60" disabled>60 s</button>
+          <button type="button" data-gate="0" disabled>until 2 events</button>
+        </div>
+        <p class="hint" id="qReason"></p>
+        <div id="qHints"></div>
+        <div class="q-cols">
+          <div>
+            <h3 id="qDetailTitle">details</h3>
+            <div class="kv" id="qKv"></div>
+          </div>
+          <div class="q-motor">
+            <h3>recent pulses</h3>
+            <div class="scroll scroll-x">
+              <table>
+                <thead><tr><th>#</th><th>t (s)</th><th>Δt (s)</th><th>pol</th><th>snr</th><th>flags</th></tr></thead>
+                <tbody id="qPulsesBody"></tbody>
+              </table>
+            </div>
+            <p class="hint">Fed by <code>quartzPulse</code> pushes (subscribe) or by polling.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <div class="body-row">
+    <div class="stack">
+      <section class="panel">
+        <h2>DSP state</h2>
+        <div class="bypass-row">
+          <label class="toggle">
+            <input type="checkbox" id="bypassChk" disabled />
+            Master bypass (process path off when checked)
+          </label>
+          <button id="btnBypassOn" disabled>Bypass on</button>
+          <button id="btnBypassOff" disabled>Bypass off</button>
+          <button id="btnRefreshState" disabled>getState</button>
+        </div>
+        <div class="toolbar" style="margin-bottom:0.65rem">
+          <button id="presetSafe" disabled class="warn">Preset: analysis only</button>
+          <button id="presetTiming" disabled>Preset: timing soak</button>
+          <button id="presetOffProcess" disabled>All process off</button>
+        </div>
+        <p class="hint">Green edge = analysis · gold edge = process. Enabling process clears bypass.</p>
+        <div class="grid-blocks" id="blocks"></div>
+      </section>
+
+      <section class="panel">
+        <h2>Live telemetry</h2>
+        <div class="tabs">
+          <button type="button" class="active" data-tab="metrics">Metrics</button>
+          <button type="button" data-tab="timing">Timing / CPU</button>
+          <button type="button" data-tab="spectrum">Spectrum</button>
+        </div>
+        <div id="tab-metrics">
+          <div class="toolbar" style="margin-bottom:0.5rem">
+            <button id="btnMetrics" disabled>getMetrics</button>
+          </div>
+          <div class="kv" id="metricsKv"></div>
+        </div>
+        <div id="tab-timing" class="hidden">
+          <div class="toolbar" style="margin-bottom:0.5rem">
+            <button id="btnTiming" disabled>getTiming</button>
+            <button id="btnResetTiming" disabled>resetTiming</button>
+          </div>
+          <div class="kv" id="timingKv"></div>
+        </div>
+        <div id="tab-spectrum" class="hidden">
+          <div class="toolbar" style="margin-bottom:0.5rem">
+            <button id="btnSpectrum" disabled>getSpectrum</button>
+          </div>
+          <p class="hint">Heavy on-device FFT — leave off during watch timing unless sniffing interference.</p>
+          <div class="scroll"><table><thead><tr><th>#</th><th>Hz</th><th>mag</th></tr></thead><tbody id="spectrumBody"></tbody></table></div>
+        </div>
+      </section>
+    </div>
+
+    <div class="stack">
+      <section class="panel" id="timebasePanel">
+        <h2>Timebase calibration</h2>
+        <div class="toolbar" style="margin-bottom:0.5rem">
+          <button id="btnTbRefresh" disabled>getTimebase</button>
+          <button id="btnTbSave" disabled class="primary">Save to flash</button>
+          <button id="btnTbClear" disabled class="danger">Clear</button>
+        </div>
+        <div class="kv" id="tbKv"></div>
+        <div class="tb-manual">
+          <label class="hint" for="tbManualPpm" style="margin:0">ppm (+ = board fast)</label>
+          <input type="number" id="tbManualPpm" step="0.001" min="-1000" max="1000" value="0" />
+          <button id="btnTbSet" disabled>Set manual</button>
+        </div>
+        <p class="hint">Sets RAM only. Use Save to keep it across reboots; saving is refused while audio is streaming.</p>
+
+        <h2 style="margin-top:1rem">Measure against this computer's clock</h2>
+        <div class="sub-grid">
+          <label>duration (min) <input type="number" id="calDuration" min="2" max="240" value="30" /></label>
+          <label>interval (s) <input type="number" id="calInterval" min="0.5" max="10" step="0.5" value="2" /></label>
+          <label>bucket (s) <input type="number" id="calBucket" min="5" max="300" value="30" /></label>
+        </div>
+        <div class="toolbar">
+          <button id="btnCalStart" disabled class="primary">Start</button>
+          <button id="btnCalStop" disabled>Stop</button>
+          <button id="btnCalApply" disabled>Apply result</button>
+        </div>
+        <div class="cal-progress"><div id="calBar"></div></div>
+        <div class="cal-result" id="calResult">—</div>
+        <p class="hint" id="calStatus">Compares the device µs timer with this computer's NTP-synced clock
+          (Date.now). Warm the board up first. Keep this tab visible: background tabs throttle timers.
+          Browser clocks are coarse, so expect ±0.3–1 ppm in 30 min.
+          For the best result use scripts/calibrate_timebase.py.</p>
+      </section>
+
+      <section class="panel">
+        <h2>Subscribe (push)</h2>
+        <div class="sub-grid">
+          <label>metricsHz <input type="number" id="subMetrics" min="0" max="20" value="5" /></label>
+          <label>beatHz <input type="number" id="subBeat" min="0" max="5" value="1" /></label>
+          <label>timingHz <input type="number" id="subTiming" min="0" max="5" value="1" /></label>
+          <label>quartzHz <input type="number" id="subQuartz" min="0" max="5" value="1" /></label>
+          <label>events <select id="subEvents"><option value="1" selected>on</option><option value="0">off</option></select></label>
+          <label>errors <select id="subErrors"><option value="1" selected>on</option><option value="0">off</option></select></label>
+          <label>quartzPulses <select id="subQuartzPulses"><option value="1" selected>on</option><option value="0">off</option></select></label>
+          <label>beats <input type="checkbox" id="subBeats" /></label>
+        </div>
+        <div class="toolbar">
+          <button id="btnSub" disabled class="primary">Apply subscribe</button>
+          <button id="btnSubOff" disabled>All push off</button>
+        </div>
+        <p class="hint" id="subStatus">subscription: idle</p>
+      </section>
+
+      <section class="panel">
+        <h2>Events</h2>
+        <div class="toolbar" style="margin-bottom:0.5rem">
+          <button id="btnEvents" disabled>getEvents</button>
+        </div>
+        <div class="scroll">
+          <table>
+            <thead><tr><th>peak</th><th>dur</th><th>snr</th><th>energy</th><th>conf</th></tr></thead>
+            <tbody id="eventsBody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="panel">
+        <h2>Errors / faults</h2>
+        <div class="toolbar" style="margin-bottom:0.5rem">
+          <button id="btnErrors" disabled>getErrors</button>
+          <button id="btnClearErrors" disabled class="danger">clearErrors</button>
+        </div>
+        <div class="scroll">
+          <table>
+            <thead><tr><th>block</th><th>reason</th><th>t_ms</th><th>sample</th></tr></thead>
+            <tbody id="errorsBody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="panel" id="probePanel">
+        <h2>BLE probe</h2>
+        <p class="hint">Reports what this browser supports for the Timegrapher BLE link. Connected over Bluetooth, the
+          probe uses that session; otherwise it opens a temporary connection (the device chooser appears).</p>
+        <div class="toolbar" style="margin:0.5rem 0">
+          <label>write mode
+            <select id="bleWriteMode">
+              <option value="withResponse">with response</option>
+              <option value="withoutResponse">without response</option>
+            </select></label>
+          <button id="btnProbe">Run probe</button>
+          <button id="btnThroughput">Run throughput test</button>
+          <button id="btnProbeCopy">Copy</button>
+        </div>
+        <pre id="probeOut">no report yet</pre>
+      </section>
+
+      <section class="panel">
+        <h2>Log</h2>
+        <div class="toolbar" style="margin-bottom:0.5rem">
+          <button id="btnClearLog">Clear</button>
+        </div>
+        <pre id="log"></pre>
+      </section>
+    </div>
+    </div>
+  </main>
+
+  <script>
+const USAGE_PAGE = 0xffa0, USAGE = 0x0001, REPORT_ID = 0x01;
+/* The device accepts requests of at most 35 fragments = 2030 bytes (replies reach 2047); longer ones are dropped silently. */
+const FLAG_MORE = 0x01, MAX_CHUNK = 58, MAX_JSON = 2030, REPORT_BYTES = 63;
+/* Keepalive: the device keeps control for 10 s after the owner's last request (BLE_TRANSPORT_PLAN.md 4.7). */
+const KEEPALIVE_IDLE_MS = 3000, KEEPALIVE_TIMEOUT_MS = 2000;
+
+const PROCESS_BLOCKS = new Set(['gain', 'limiter', 'filterBank', 'softGate', 'notch', 'agc', 'firBank']);
+const BLOCK_META = {
+  levelMeter: { label: 'levelMeter', kind: 'analysis', params: [] },
+  noiseFloor: { label: 'noiseFloor', kind: 'analysis', params: [] },
+  eventDetect: {
+    label: 'eventDetect', kind: 'analysis',
+    params: [
+      { key: 'threshold', type: 'number', step: 0.5 },
+      { key: 'prerollMs', type: 'number', step: 1 },
+      { key: 'tailMs', type: 'number', step: 1 },
+    ],
+  },
+  beatRate: {
+    label: 'beatRate',
+    kind: 'analysis',
+    params: [
+      { key: 'liftAngle', type: 'number', step: 1, min: 10, max: 90 },
+      { key: 'vph', type: 'number', step: 100, min: 0 },
+      { key: 'windowS', type: 'number', step: 1, min: 2, max: 30 },
+      { key: 'avgS', type: 'number', step: 1, min: 1, max: 60 },
+    ],
+  },
+  eventLog: { label: 'eventLog', kind: 'analysis', params: [] },
+  spectrum: {
+    label: 'spectrum', kind: 'analysis',
+    params: [{ key: 'stride', type: 'number', step: 1, min: 1 }],
+  },
+  gain: { label: 'gain', kind: 'process', params: [{ key: 'db', type: 'number', step: 0.5 }] },
+  limiter: { label: 'limiter', kind: 'process', params: [] },
+  filterBank: {
+    label: 'filterBank', kind: 'process',
+    params: [{ key: 'preset', type: 'select', options: [['0', 'off'], ['1', 'wide'], ['2', 'med'], ['3', 'narrow']] }],
+  },
+  firBank: {
+    label: 'firBank', kind: 'process',
+    params: [{ key: 'preset', type: 'select', options: [['0', 'off'], ['1', 'wide'], ['2', 'med'], ['3', 'narrow']] }],
+  },
+  softGate: {
+    label: 'softGate', kind: 'process',
+    params: [
+      { key: 'floorDb', type: 'number', step: 1 },
+      { key: 'attackMs', type: 'number', step: 0.5 },
+      { key: 'releaseMs', type: 'number', step: 1 },
+    ],
+  },
+  notch: {
+    label: 'notch', kind: 'process',
+    params: [{ key: 'hz', type: 'select', options: [['50', '50 Hz'], ['60', '60 Hz']] }],
+  },
+  agc: {
+    label: 'agc', kind: 'process',
+    params: [
+      { key: 'target', type: 'number', step: 0.05 },
+      { key: 'tauS', type: 'number', step: 0.1 },
+    ],
+  },
+};
+
+const logEl = document.getElementById('log');
+/**
+ * Appends a timestamped line to the page log.
+ * @param {...*} a values; non-strings are JSON encoded.
+ */
+function log(...a) {
+  const t = new Date().toISOString().slice(11, 19);
+  logEl.textContent += `[${t}] ` + a.map((x) => (typeof x === 'string' ? x : JSON.stringify(x))).join(' ') + '\n';
+  logEl.scrollTop = logEl.scrollHeight;
+}
+
+/* framer:begin (extracted by the Node framing test) */
+/**
+ * Splits JSON messages into control-plane frames and reassembles replies.
+ * Frame layout: flags, msgSeq, fragIndex, fragCount, payloadLen, chunk (HID_CONTROL_PLANE.md 3.2).
+ */
+class HidFramer {
+  /**
+   * @param {boolean} [pad=true] true: every frame is a full 63-byte report (WebHID).
+   *   false: the frame is exactly 5 + payloadLen bytes (BLE, one frame per ATT value).
+   */
+  constructor(pad = true) { this._txSeq = 0; this._rx = null; this.onMessage = null; this._pad = pad; }
+  /**
+   * Encodes one request into frames.
+   * @param {object} obj request body.
+   * @returns {Uint8Array[]} frames in send order.
+   */
+  encode(obj) {
+    const text = new TextEncoder().encode(JSON.stringify(obj));
+    if (text.length > MAX_JSON) throw new Error('json too large');
+    const fragCount = Math.max(1, Math.ceil(text.length / MAX_CHUNK));
+    const seq = (this._txSeq++) & 0xff;
+    const reports = [];
+    for (let i = 0; i < fragCount; i++) {
+      const chunk = text.subarray(i * MAX_CHUNK, Math.min(text.length, (i + 1) * MAX_CHUNK));
+      const buf = new Uint8Array(this._pad ? REPORT_BYTES : 5 + chunk.length); /* HID: full 63-byte report, zero padded */
+      buf[0] = i + 1 < fragCount ? FLAG_MORE : 0;
+      buf[1] = seq; buf[2] = i; buf[3] = fragCount; buf[4] = chunk.length;
+      buf.set(chunk, 5);
+      reports.push(buf);
+    }
+    return reports;
+  }
+  /**
+   * Feeds one received frame; calls onMessage when a message completes.
+   * @param {DataView|Uint8Array} data one frame (padding after 5 + payloadLen is ignored).
+   */
+  push(data) {
+    const u8 = data instanceof Uint8Array ? data : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    if (u8.length < 5) return;
+    const seq = u8[1], fragIndex = u8[2], fragCount = u8[3], payloadLen = u8[4];
+    const chunk = u8.subarray(5, 5 + payloadLen);
+    if (!this._rx || this._rx.seq !== seq) this._rx = { seq, parts: Array(fragCount), got: 0, count: fragCount };
+    if (fragIndex >= this._rx.count || this._rx.parts[fragIndex]) return;
+    this._rx.parts[fragIndex] = chunk; this._rx.got++;
+    if (this._rx.got !== this._rx.count) return;
+    let total = 0; for (const p of this._rx.parts) total += p.byteLength;
+    const out = new Uint8Array(total); let o = 0;
+    for (const p of this._rx.parts) { out.set(p, o); o += p.byteLength; }
+    this._rx = null;
+    let obj;
+    try { obj = JSON.parse(new TextDecoder().decode(out)); }
+    catch (e) { log('parse error', e.message); return; }
+    if (this.onMessage) this.onMessage(obj);
+  }
+}
+/* framer:end */
+
+/**
+ * Transport over WebHID: one 63-byte report per frame, report ID 1.
+ */
+class HidTransport {
+  /** @param {HIDDevice} device an opened HID device. */
+  constructor(device) {
+    this.kind = 'usbHid';
+    this.padFrames = true;
+    this.device = device;
+    this.name = device.productName || String(device.productId);
+    this.onFrame = null;
+    this.onClose = null;
+    this._onInput = (ev) => {
+      if (ev.reportId !== REPORT_ID) return;
+      if (this.onFrame) this.onFrame(ev.data);
+    };
+    this._onDisconnect = () => { this._detach(); if (this.onClose) this.onClose('device disconnected'); };
+    device.addEventListener('inputreport', this._onInput);
+    device.addEventListener('disconnect', this._onDisconnect);
+  }
+  /**
+   * Opens the device chooser and returns an opened transport.
+   * @returns {Promise<HidTransport|null>} null when the user cancels.
+   */
+  static async open() {
+    if (!navigator.hid) throw new Error('WebHID not available (use Chromium on localhost/HTTPS)');
+    const devices = await navigator.hid.requestDevice({ filters: [{ usagePage: USAGE_PAGE, usage: USAGE }] });
+    const device = devices[0];
+    if (!device) return null;
+    if (!device.opened) await device.open();
+    return new HidTransport(device);
+  }
+  /**
+   * Sends one frame.
+   * @param {Uint8Array} frame padded 63-byte report.
+   */
+  async sendFrame(frame) { await this.device.sendReport(REPORT_ID, frame); }
+  /** Removes the device listeners. */
+  _detach() {
+    try { this.device.removeEventListener('inputreport', this._onInput); } catch (_) {}
+    try { this.device.removeEventListener('disconnect', this._onDisconnect); } catch (_) {}
+  }
+  /** Closes the device. Does not call onClose. */
+  async close() {
+    this._detach();
+    if (this.device.opened) await this.device.close();
+  }
+}
+
+/**
+ * Control-plane client: request/reply over a transport, notifications, and the keepalive that
+ * holds the device's control lease while the page is idle.
+ */
+class Client {
+  /** @param {HidTransport|object} transport HidTransport or Ble.Transport. */
+  constructor(transport) {
+    this.transport = transport;
+    this.framer = new HidFramer(transport.padFrames);
+    this._pending = new Map();
+    this._nextId = 1;
+    this._idleTimer = null;
+    this._owned = true;
+    this._disposed = false;
+    this.onNotify = null;
+    this.tap = null;
+    this.onLinkBusy = null;
+    this.onControlReleased = null;
+    this.framer.onMessage = (msg) => {
+      if (msg.notify) {
+        if (msg.op === 'controlReleased') {
+          this._owned = false;
+          this._stopKeepalive();
+          if (this.onControlReleased) this.onControlReleased(msg.data?.to);
+          return;
+        }
+        if (this.tap) this.tap(msg);
+        if (this.onNotify) this.onNotify(msg);
+        return;
+      }
+      const p = this._pending.get(msg.id);
+      if (!p) return;
+      this._pending.delete(msg.id);
+      clearTimeout(p.timer);
+      if (msg.ok) {
+        if (p.op === 'claim' || (p.op !== 'hello' && p.op !== 'ping')) this._owned = true;
+        if (p.op === 'hello' && msg.result?.control) {
+          const c = msg.result.control;
+          this._owned = c.owner == null || c.self === true;
+        }
+        p.resolve(msg.result);
+      } else {
+        if (msg.error?.code === 'linkBusy') {
+          this._owned = false;
+          this._stopKeepalive();
+          if (this.onLinkBusy) this.onLinkBusy(msg.error);
+        }
+        p.reject(Object.assign(new Error(msg.error?.message || 'rpc error'), msg.error || {}));
+      }
+    };
+    transport.onFrame = (data) => this.framer.push(data);
+  }
+  /**
+   * Sends a request and waits for its reply.
+   * @param {string} op operation name.
+   * @param {object} [extra] request fields besides v, id and op.
+   * @param {number} [timeoutMs=4000] reply timeout.
+   * @returns {Promise<*>} the reply's result.
+   */
+  async request(op, extra = {}, timeoutMs = 4000) {
+    const id = this._nextId++;
+    const body = { v: 1, id, op, ...extra };
+    const result = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (this._pending.has(id)) {
+          this._pending.delete(id);
+          reject(new Error('timeout'));
+        }
+      }, timeoutMs);
+      this._pending.set(id, { resolve, reject, timer, op });
+    });
+    this._armKeepalive();
+    try {
+      for (const f of this.framer.encode(body)) await this.transport.sendFrame(f);
+    } catch (e) {
+      const p = this._pending.get(id);
+      if (p) { clearTimeout(p.timer); this._pending.delete(id); }
+      result.catch(() => {});
+      throw e;
+    }
+    return result;
+  }
+  /** Restarts the idle timer; after 3 s without a request a ping keeps the control lease alive. */
+  _armKeepalive() {
+    clearTimeout(this._idleTimer);
+    if (this._disposed || !this._owned) return;
+    this._idleTimer = setTimeout(() => {
+      this.request('ping', { t: Math.floor(performance.now()) }, KEEPALIVE_TIMEOUT_MS)
+        .catch((e) => log('keepalive failed', e.message || e));
+    }, KEEPALIVE_IDLE_MS);
+  }
+  /** Stops the keepalive (ownership lost or client disposed). */
+  _stopKeepalive() { clearTimeout(this._idleTimer); this._idleTimer = null; }
+  /** Marks this client as the owner again (after a successful claim) and restarts the keepalive. */
+  markOwned() { this._owned = true; this._armKeepalive(); }
+  /** Stops the keepalive, rejects pending requests and detaches from the transport. */
+  dispose() {
+    this._disposed = true;
+    this._stopKeepalive();
+    this.transport.onFrame = null;
+    for (const [, p] of this._pending) { clearTimeout(p.timer); p.reject(new Error('disconnected')); }
+    this._pending.clear();
+  }
+}
+
+/**
+ * Web Bluetooth transport, probe and throughput test (BLE_TRANSPORT_PLAN.md 4.1-4.4, 6.2).
+ * One frame per GATT value, unpadded (5 + payloadLen bytes); one GATT operation in flight at a time.
+ */
+const Ble = (() => {
+  const SERVICE = 'c137e7c0-92b4-4d9e-87e0-9ba757169016';
+  const RX_UUID = 'c137e7c1-92b4-4d9e-87e0-9ba757169016';
+  const TX_UUID = 'c137e7c2-92b4-4d9e-87e0-9ba757169016';
+  const INFO_UUID = 'c137e7c3-92b4-4d9e-87e0-9ba757169016';
+  const MIN_MTU = 66, MTU_RETRIES = 3, MTU_WAIT_MS = 300, MAX_VALUE = 63;
+
+  /**
+   * @param {number} ms delay.
+   * @returns {Promise<void>} resolves after ms.
+   */
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  /**
+   * Lists the GATT properties that are set on a characteristic.
+   * @param {BluetoothRemoteGATTCharacteristic} c characteristic.
+   * @returns {string[]} names of the true properties.
+   */
+  function propNames(c) {
+    // The properties are getters on the prototype, so Object.keys() sees none.
+    const names = ['broadcast', 'read', 'writeWithoutResponse', 'write', 'notify', 'indicate',
+      'authenticatedSignedWrites', 'reliableWrite', 'writableAuxiliaries'];
+    return names.filter((k) => c.properties && c.properties[k]);
+  }
+
+  /**
+   * Shows the device chooser (filters of plan 4.2). If the browser rejects the namePrefix filter,
+   * retries with the service filter only (risk R-4).
+   * @param {object} rep probe report; receives requestDeviceFilter.
+   * @returns {Promise<BluetoothDevice|null>} null when the user cancels.
+   */
+  async function requestDevice(rep) {
+    const bt = navigator.bluetooth;
+    try {
+      const d = await bt.requestDevice({
+        filters: [{ services: [SERVICE] }, { namePrefix: 'TG-' }], optionalServices: [SERVICE],
+      });
+      rep.requestDeviceFilter = 'services + namePrefix accepted';
+      return d;
+    } catch (e) {
+      if (e.name === 'NotFoundError') return null;
+      rep.requestDeviceFilter = `namePrefix filter rejected (${e.name}: ${e.message}); retried with services only`;
+      /* requestDevice needs a user gesture; the second call may be refused (SecurityError) if the first
+         consumed the activation. That error is recorded in rep.requestDeviceFilter below. */
+      log('requestDevice with namePrefix failed, retrying without it:', e.message || e);
+    }
+    try {
+      return await bt.requestDevice({ filters: [{ services: [SERVICE] }], optionalServices: [SERVICE] });
+    } catch (e) {
+      if (e.name === 'NotFoundError') return null;
+      rep.requestDeviceFilter += `; retry failed (${e.name}: ${e.message})`;
+      throw new Error(`requestDevice failed: ${rep.requestDeviceFilter}`);
+    }
+  }
+
+  /** Control-plane link over the Timegrapher GATT service. */
+  class Transport {
+    /**
+     * @param {BluetoothDevice} device connected device.
+     * @param {{rx: BluetoothRemoteGATTCharacteristic, tx: BluetoothRemoteGATTCharacteristic}} chars characteristics.
+     * @param {object} info parsed INFO value.
+     * @param {string} writeMode 'withResponse' or 'withoutResponse'.
+     * @param {object} openReport what open() learned about this browser and device (probe input).
+     */
+    constructor(device, chars, info, writeMode, openReport) {
+      this.kind = 'ble';
+      this.padFrames = false;
+      this.device = device;
+      this.name = device.name || 'Timegrapher';
+      this.info = info;
+      this.writeMode = writeMode;
+      this.openReport = openReport;
+      this.onFrame = null;
+      this.onClose = null;
+      this._rx = chars.rx;
+      this._tx = chars.tx;
+      this._chain = Promise.resolve();
+      this._closed = false;
+      this._onValue = (ev) => {
+        const v = ev.target.value;
+        if (!v || v.byteLength > MAX_VALUE) return; /* longer than 63 bytes: invalid, dropped */
+        if (this.onFrame) this.onFrame(new Uint8Array(v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength)));
+      };
+      this._onGattDisconnect = () => {
+        if (this._closed) return;
+        this._closed = true;
+        this._detach();
+        if (this.onClose) this.onClose('Bluetooth disconnected');
+      };
+      this._tx.addEventListener('characteristicvaluechanged', this._onValue);
+      device.addEventListener('gattserverdisconnected', this._onGattDisconnect);
+    }
+
+    /**
+     * Chooses a device, connects, validates INFO and starts notifications on TX.
+     * @param {{writeMode?: string}} [options] write mode, default 'withResponse'.
+     * @returns {Promise<Transport|null>} null when the user cancels the chooser.
+     */
+    static async open(options = {}) {
+      if (!navigator.bluetooth) throw new Error('Web Bluetooth not available in this browser');
+      const rep = {};
+      const device = await requestDevice(rep);
+      if (!device) return null;
+      rep.deviceName = device.name || null;
+      try {
+        const server = await device.gatt.connect();
+        const service = await server.getPrimaryService(SERVICE);
+        const rx = await service.getCharacteristic(RX_UUID);
+        const tx = await service.getCharacteristic(TX_UUID);
+        const infoChar = await service.getCharacteristic(INFO_UUID);
+        rep.characteristics = { rx: propNames(rx), tx: propNames(tx), info: propNames(infoChar) };
+        rep.writeValueWithResponse = typeof rx.writeValueWithResponse === 'function';
+        rep.writeValueWithoutResponse = typeof rx.writeValueWithoutResponse === 'function';
+        let info = null;
+        for (let i = 0; i <= MTU_RETRIES; i++) {
+          const dv = await infoChar.readValue();
+          rep.infoRaw = new TextDecoder().decode(dv);
+          info = JSON.parse(rep.infoRaw);
+          if (info.seg === 1) throw new Error('BLE segmented mode (INFO seg=1) is not supported by this page');
+          if (info.mtu >= MIN_MTU) break;
+          if (i < MTU_RETRIES) await sleep(MTU_WAIT_MS);
+        }
+        rep.info = info;
+        if (info.mtu < MIN_MTU) {
+          throw new Error(`BLE link MTU ${info.mtu} is below ${MIN_MTU}; this browser/OS cannot run the control plane`);
+        }
+        const t = new Transport(device, { rx, tx }, info, options.writeMode || 'withResponse', rep);
+        try {
+          await tx.startNotifications();
+          rep.startNotifications = 'ok';
+        } catch (e) {
+          rep.startNotifications = `failed: ${e.name}: ${e.message}`;
+          await t.close();
+          throw e;
+        }
+        return t;
+      } catch (e) {
+        try { if (device.gatt.connected) device.gatt.disconnect(); } catch (_) {}
+        throw e;
+      }
+    }
+
+    /**
+     * Writes one frame. Writes are serialised: only one GATT operation is in flight.
+     * @param {Uint8Array} frame unpadded frame, 5..63 bytes.
+     * @returns {Promise<void>} resolves when the write completes.
+     */
+    sendFrame(frame) {
+      if (frame.length > MAX_VALUE) return Promise.reject(new Error('frame longer than 63 bytes'));
+      const run = () => this._write(frame);
+      const p = this._chain.then(run, run);
+      this._chain = p.catch(() => {});
+      return p;
+    }
+
+    /**
+     * Performs one RX write using the selected mode, falling back to what the browser offers.
+     * @param {Uint8Array} frame frame bytes.
+     */
+    async _write(frame) {
+      if (this._closed) throw new Error('disconnected');
+      const rx = this._rx;
+      if (this.writeMode === 'withoutResponse' && typeof rx.writeValueWithoutResponse === 'function') {
+        await rx.writeValueWithoutResponse(frame);
+      } else if (typeof rx.writeValueWithResponse === 'function') {
+        await rx.writeValueWithResponse(frame);
+      } else {
+        await rx.writeValue(frame);
+      }
+    }
+
+    /** Removes the characteristic and device listeners. */
+    _detach() {
+      try { this._tx.removeEventListener('characteristicvaluechanged', this._onValue); } catch (_) {}
+      try { this.device.removeEventListener('gattserverdisconnected', this._onGattDisconnect); } catch (_) {}
+    }
+
+    /** Stops notifications and disconnects. Idempotent; does not call onClose. */
+    async close() {
+      this._closed = true;
+      try { await this._tx.stopNotifications(); } catch (_) {}
+      this._detach();
+      try { if (this.device.gatt.connected) this.device.gatt.disconnect(); } catch (_) {}
+    }
+  }
+
+  /**
+   * Runs fn with a BLE client: the page's own session if it is a BLE one, else a temporary connection.
+   * @param {Client|null} pageClient the page's current client.
+   * @param {string} writeMode write mode for a temporary connection.
+   * @param {function(Client, boolean): Promise<void>} fn work; second argument is true for a temporary session.
+   */
+  async function withSession(pageClient, writeMode, fn) {
+    if (pageClient && pageClient.transport.kind === 'ble') {
+      await fn(pageClient, false);
+      return;
+    }
+    const t = await Transport.open({ writeMode });
+    if (!t) throw new Error('No device selected');
+    const c = new Client(t); /* onLinkBusy stays null: a temporary session never prompts for takeover */
+    let lost = null;
+    t.onClose = (r) => { lost = r; };
+    try {
+      await fn(c, true);
+    } finally {
+      c.dispose();
+      if (!lost) await t.close();
+    }
+  }
+
+  /**
+   * Collects the browser/device capability report.
+   * @param {Client|null} pageClient the page's current client.
+   * @param {string} writeMode write mode for a temporary connection.
+   * @returns {Promise<object>} the report.
+   */
+  async function probe(pageClient, writeMode) {
+    const bt = navigator.bluetooth;
+    const rep = {
+      time: new Date().toISOString(),
+      userAgent: navigator.userAgent,
+      bluetoothPresent: !!bt,
+      getAvailability: bt && typeof bt.getAvailability === 'function' ? 'present' : 'missing',
+      gattserverdisconnectedEvent: 'not tested',
+    };
+    if (!bt) return rep;
+    if (rep.getAvailability === 'present') {
+      try { rep.availability = await bt.getAvailability(); } catch (e) { rep.availability = `error: ${e.message}`; }
+    }
+    await withSession(pageClient, writeMode, async (c, temp) => {
+      Object.assign(rep, c.transport.openReport);
+      rep.writeMode = c.transport.writeMode;
+      rep.hello = null;
+      try {
+        const h = await c.request('hello');
+        rep.hello = { link: h.link || null, control: h.control || null, board: h.board || null, caps: { ble: !!h.caps?.ble } };
+      } catch (e) { rep.hello = `error: ${e.message || e}`; }
+      if (temp) {
+        let fired = false;
+        c.transport.device.addEventListener('gattserverdisconnected', () => { fired = true; }, { once: true });
+        await c.transport.close();
+        await sleep(500);
+        rep.gattserverdisconnectedEvent = fired ? 'fired on disconnect' : 'not observed within 500 ms of disconnect()';
+      } else {
+        rep.gattserverdisconnectedEvent = 'listener registered; not tested (session in use)';
+      }
+    });
+    return rep;
+  }
+
+  /**
+   * Measures ping round trips, then the delivered notify rates at the maximum subscription rates.
+   * @param {Client|null} pageClient the page's current client.
+   * @param {string} writeMode write mode for a temporary connection.
+   * @param {function(string): void} status progress callback.
+   * @returns {Promise<object>} the throughput report.
+   */
+  async function throughput(pageClient, writeMode, status) {
+    const out = {};
+    await withSession(pageClient, writeMode, async (c) => {
+      const rtts = [];
+      let failed = 0;
+      for (let i = 0; i < 100; i++) {
+        status(`ping ${i + 1}/100`);
+        const t0 = performance.now();
+        try {
+          await c.request('ping', { t: Math.floor(t0) }, 2000);
+          rtts.push(performance.now() - t0);
+        } catch (_) { failed++; }
+      }
+      rtts.sort((a, b) => a - b);
+      const n = rtts.length;
+      out.ping = {
+        sent: 100, failed,
+        meanMs: n ? +(rtts.reduce((a, b) => a + b, 0) / n).toFixed(2) : null,
+        p95Ms: n ? +rtts[Math.min(n - 1, Math.ceil(0.95 * n) - 1)].toFixed(2) : null,
+        minMs: n ? +rtts[0].toFixed(2) : null,
+        maxMs: n ? +rtts[n - 1].toFixed(2) : null,
+      };
+      const requested = { metrics: 20, beat: 5, timing: 5, quartz: 5 };
+      const counts = {};
+      c.tap = (m) => { counts[m.op] = (counts[m.op] || 0) + 1; };
+      const off = {
+        metricsHz: 0, beatHz: 0, timingHz: 0, quartzHz: 0, events: false, errors: false, quartzPulses: false, beats: false,
+      };
+      try {
+        const t0 = performance.now();
+        try {
+          out.subscribeResult = await c.request('subscribe', { ...off, metricsHz: 20, beatHz: 5, timingHz: 5, quartzHz: 5 });
+        } catch (e) {
+          if (e.code !== 'linkBusy') throw e;
+          out.notifies = {
+            skipped: `linkBusy: ${e.message}`,
+            hint: 'disconnect the USB session or take over',
+          };
+          return;
+        }
+        for (let s = 10; s > 0; s--) { status(`subscribe at max rates, ${s} s left`); await sleep(1000); }
+        const elapsedS = (performance.now() - t0) / 1000;
+        out.subscribeWindowS = +elapsedS.toFixed(2);
+        out.notifies = {};
+        for (const [op, hz] of Object.entries(requested)) {
+          const cnt = counts[op] || 0;
+          out.notifies[op] = { requestedHz: hz, count: cnt, deliveredHz: +(cnt / elapsedS).toFixed(2) };
+        }
+      } finally {
+        c.tap = null;
+        if (out.subscribeResult !== undefined) {
+          try { await c.request('subscribe', off); } catch (e) { out.unsubscribeError = e.message || String(e); }
+        }
+      }
+    });
+    return out;
+  }
+
+  return { Transport, probe, throughput, SERVICE };
+})();
+
+let client = null;
+let state = { bypass: true, blocks: {} };
+let caps = null;
+
+const needConn = [
+  'btnDisconnect', 'btnHello', 'btnPing', 'btnRefresh', 'btnBypassOn', 'btnBypassOff',
+  'btnRefreshState', 'bypassChk', 'presetSafe', 'presetTiming', 'presetOffProcess',
+  'btnMetrics', 'btnTiming', 'btnResetTiming', 'btnBeat', 'btnLink', 'btnSpectrum',
+  'btnSub', 'btnSubOff', 'btnEvents', 'btnErrors', 'btnClearErrors',
+  'btnTbRefresh', 'btnTbSave', 'btnTbClear', 'btnTbSet', 'btnCalStart', 'avgS',
+  'btnGetDevice', 'modeSel', 'btnSetDevice', 'btnStart', 'btnStop',
+  'btnGetBeats', 'btnGetGps', 'btnGetTbLog',
+];
+
+/**
+ * Enables or disables the connection-dependent controls and updates the status label.
+ * @param {boolean} on true when a session is open.
+ */
+function setConnected(on) {
+  document.getElementById('connLabel').innerHTML =
+    `<span class="dot${on ? ' on' : ''}" id="connDot"></span>${on ? 'connected' : 'disconnected'}`;
+  if (!on) {
+    document.getElementById('dLink').textContent = '—';
+    document.getElementById('dControl').textContent = '—';
+  }
+  document.getElementById('btnConnect').disabled = on;
+  document.getElementById('transportSel').disabled = on;
+  for (const id of needConn) {
+    const el = document.getElementById(id);
+    if (el) el.disabled = !on;
+  }
+  /* Calibration buttons also depend on whether a measurement is running. */
+  if (cal?.running) document.getElementById('btnCalStart').disabled = true;
+  if (!on) document.getElementById('btnCalApply').disabled = true;
+  if (!on) setQuartzPoll(false);
+  setQuartzControls();
+}
+
+function fmt(n, d = 4) {
+  if (n == null || Number.isNaN(n)) return '—';
+  if (typeof n === 'number') return Number.isInteger(n) ? String(n) : n.toFixed(d);
+  return String(n);
+}
+
+function fillKv(el, rows) {
+  /* A row ['§', title] is a section heading. */
+  el.innerHTML = rows.map(([k, v, cls]) => (k === '§'
+    ? `<div class="sect"><span>${v}</span></div>`
+    : `<div><span>${k}</span><span class="${cls || ''}">${v}</span></div>`)).join('');
+}
+
+function renderMetrics(m) {
+  if (!m) return;
+  fillKv(document.getElementById('metricsKv'), [
+    ['prePeak', fmt(m.prePeak, 5)],
+    ['postPeak', fmt(m.postPeak, 5)],
+    ['preRms', fmt(m.preRms, 5)],
+    ['postRms', fmt(m.postRms, 5)],
+    ['noiseFloor', fmt(m.noiseFloor, 6)],
+    ['agcGainDb', fmt(m.agcGainDb, 2)],
+    ['clipCount', fmt(m.clipCount, 0)],
+    ['limiterCount', fmt(m.limiterCount, 0)],
+  ]);
+}
+
+function renderTiming(t) {
+  if (!t) return;
+  const headroom = t.dspBlockBudgetUs > 0
+    ? Math.max(0, Math.round(100 * (1 - t.dspBlockUsMax / t.dspBlockBudgetUs)))
+    : 0;
+  const busyCls = t.loopBusyPct >= 85 ? 'bad' : t.loopBusyPct >= 60 ? 'warn' : 'good';
+  fillKv(document.getElementById('timingKv'), [
+    ['block us last/mean/max', `${t.dspBlockUsLast}/${t.dspBlockUsMean}/${t.dspBlockUsMax}`],
+    ['budget us', fmt(t.dspBlockBudgetUs, 0)],
+    ['headroom (vs max)', `${headroom}%`, headroom < 20 ? 'bad' : 'good'],
+    ['blocks', fmt(t.dspBlocks, 0)],
+    ['loop busy %', `${t.loopBusyPct}%`, busyCls],
+    ['loop us max', fmt(t.loopUsMax, 0)],
+    ['idle us/s', fmt(t.idleUsPerS, 0)],
+    ['underruns', fmt(t.underruns, 0), t.underruns ? 'bad' : 'good'],
+    ['shortWrites', fmt(t.shortWrites, 0), t.shortWrites ? 'warn' : ''],
+    ['ring min/max', `${t.ringMin}/${t.ringMax}`],
+  ]);
+}
+
+function fmtWindow(w, key) {
+  if (!w) return 'n/a';
+  const validKey = key === 'rateSDay' ? 'rateValid'
+    : key === 'beatErrorMs' ? 'beatErrorValid' : 'amplitudeValid';
+  return w[validKey] ? fmt(w[key], key === 'beatErrorMs' ? 3 : key === 'amplitudeDeg' ? 1 : 2) : 'n/a';
+}
+
+/** Shows the device's avgS in the quick selector (adds an option for odd values). */
+function syncAvgSelect(v) {
+  const sel = document.getElementById('avgS');
+  if (v == null || !Number.isFinite(v) || document.activeElement === sel) return;
+  const s = String(v);
+  if (![...sel.options].some((o) => o.value === s)) {
+    sel.add(new Option(`${s} s`, s));
+  }
+  sel.value = s;
+}
+
+function renderBeat(b) {
+  if (!b) return;
+  const raw = b.vphRaw != null ? fmt(b.vphRaw, 1) : '—';
+  const rateStr = b.rateValid ? `${fmt(b.rateSDay, 1)} s/d` : '—';
+  document.getElementById('beatVph').innerHTML =
+    `${raw} <span class="nearest" id="beatNearest">${b.vphNearest ? `→ ${b.vphNearest}` : ''}</span>` +
+    ` <span class="nearest">${rateStr}</span>`;
+  const inst = b.instant || b;
+  const a1 = b.avg1s;
+  const aL = b.avgLong;
+  const L = b.avgS != null ? `${fmt(b.avgS, 0)}s` : 'avg';
+  syncAvgSelect(b.avgS);
+  fillKv(document.getElementById('beatKv'), [
+    ['locked', b.locked ? 'yes' : 'no', b.locked ? 'good' : 'warn'],
+    [`rate instant / 1s / ${L}`,
+      `${fmtWindow(inst, 'rateSDay')} / ${fmtWindow(a1, 'rateSDay')} / ${fmtWindow(aL, 'rateSDay')}`],
+    [`BE instant / 1s / ${L}`,
+      `${fmtWindow(inst, 'beatErrorMs')} / ${fmtWindow(a1, 'beatErrorMs')} / ${fmtWindow(aL, 'beatErrorMs')}`],
+    [`amp instant / 1s / ${L}`,
+      `${fmtWindow(inst, 'amplitudeDeg')} / ${fmtWindow(a1, 'amplitudeDeg')} / ${fmtWindow(aL, 'amplitudeDeg')}`],
+    [`avg samples 1s / ${L}`, `${a1?.samples ?? '—'} / ${aL?.samples ?? '—'}`],
+    ['liftAngleDeg', fmt(b.liftAngleDeg, 1)],
+    ['liftTimeMs', fmt(b.liftTimeMs, 3)],
+    ['confidence', fmt(b.confidence, 3)],
+    ['intervalSamples', fmt(b.intervalSamples, 0)],
+    ['eventsSeen', fmt(b.eventsSeen, 0)],
+    ['intervalsHeld', fmt(b.intervalsHeld, 0)],
+    ['sourceHz', fmt(b.sourceHz, 0)],
+    ['sourceHzMeasured', b.sourceHzMeasured ? fmt(b.sourceHzMeasured, 3) : '—'],
+    ['timebaseOk', b.timebaseOk ? 'yes' : 'no', b.timebaseOk ? 'good' : 'bad'],
+    ['ratePoints', fmt(b.ratePoints, 0)],
+    ['jitterUs', fmt(b.jitterUs, 1)],
+    ['calPpm / source', `${fmt(b.calPpm, 3)} / ${b.calSource ?? '—'}`,
+      b.calSource && b.calSource !== 'none' ? 'good' : 'warn'],
+  ]);
+}
+
+function renderSpectrum(s) {
+  const body = document.getElementById('spectrumBody');
+  if (!s || !s.valid) {
+    body.innerHTML = `<tr><td colspan="3">${s ? 'invalid / empty' : '—'}</td></tr>`;
+    return;
+  }
+  body.innerHTML = (s.peaks || []).map((p, i) =>
+    `<tr><td>${i}</td><td>${fmt(p.hz, 1)}</td><td>${fmt(p.mag, 4)}</td></tr>`).join('')
+    || '<tr><td colspan="3">no peaks</td></tr>';
+}
+
+function renderEvents(list) {
+  const body = document.getElementById('eventsBody');
+  const ev = list || [];
+  body.innerHTML = ev.length
+    ? ev.map((e) => `<tr>
+        <td>${e.peakSample}</td><td>${e.durationSamples}</td>
+        <td>${fmt(e.snrDb, 1)}</td><td>${fmt(e.energy, 4)}</td><td>${fmt(e.confidence, 2)}</td>
+      </tr>`).join('')
+    : '<tr><td colspan="5">none</td></tr>';
+}
+
+function renderErrors(list) {
+  const body = document.getElementById('errorsBody');
+  const err = list || [];
+  body.innerHTML = err.length
+    ? err.map((e) => `<tr>
+        <td>${e.block}</td><td class="bad">${e.reason}</td>
+        <td>${e.uptimeMs}</td><td>${e.sampleIndex}</td>
+      </tr>`).join('')
+    : '<tr><td colspan="4">none</td></tr>';
+}
+
+function renderBlocks() {
+  const root = document.getElementById('blocks');
+  const order = caps?.blocks?.length
+    ? caps.blocks
+    : Object.keys(BLOCK_META);
+  document.getElementById('bypassChk').checked = !!state.bypass;
+
+  root.innerHTML = order.map((key) => {
+    const meta = BLOCK_META[key] || { label: key, kind: PROCESS_BLOCKS.has(key) ? 'process' : 'analysis', params: [] };
+    const blk = state.blocks?.[key] || { enabled: false, params: {} };
+    const params = meta.params.map((p) => {
+      const val = blk.params?.[p.key] ?? '';
+      if (p.type === 'select') {
+        const opts = p.options.map(([v, lab]) =>
+          `<option value="${v}" ${String(val) === String(v) ? 'selected' : ''}>${lab}</option>`).join('');
+        return `<div class="param"><span>${p.key}</span>
+          <select data-block="${key}" data-param="${p.key}">${opts}</select></div>`;
+      }
+      return `<div class="param"><span>${p.key}</span>
+        <input type="number" data-block="${key}" data-param="${p.key}" value="${val}"
+          step="${p.step ?? 1}" ${p.min != null ? `min="${p.min}"` : ''} ${p.max != null ? `max="${p.max}"` : ''} /></div>`;
+    }).join('');
+    const ro = key === 'agc' && blk.params?.gainDb != null
+      ? `<div class="param"><span>gainDb (ro)</span><span>${fmt(blk.params.gainDb, 2)}</span></div>` : '';
+    return `<div class="block ${meta.kind} ${blk.enabled ? 'on' : ''}" data-key="${key}">
+      <div class="block-head">
+        <span class="block-name">${meta.label}</span>
+        <span class="tag">${meta.kind}</span>
+      </div>
+      <label class="toggle">
+        <input type="checkbox" data-enable="${key}" ${blk.enabled ? 'checked' : ''} ${client ? '' : 'disabled'} />
+        enabled
+      </label>
+      <div class="params">${params}${ro}
+        ${meta.params.length ? `<button type="button" data-apply="${key}" ${client ? '' : 'disabled'}>Apply params</button>` : ''}
+      </div>
+    </div>`;
+  }).join('');
+
+  root.querySelectorAll('[data-enable]').forEach((chk) => {
+    chk.onchange = async () => {
+      const key = chk.getAttribute('data-enable');
+      await patchState({ blocks: { [key]: { enabled: chk.checked } } });
+    };
+  });
+  root.querySelectorAll('[data-apply]').forEach((btn) => {
+    btn.onclick = async () => {
+      const key = btn.getAttribute('data-apply');
+      const params = {};
+      root.querySelectorAll(`[data-block="${key}"]`).forEach((inp) => {
+        const pk = inp.getAttribute('data-param');
+        params[pk] = inp.tagName === 'SELECT' || inp.type === 'number' ? Number(inp.value) : inp.value;
+      });
+      await patchState({ blocks: { [key]: { params } } });
+    };
+  });
+}
+
+async function patchState(patch) {
+  if (!client) return;
+  try {
+    const r = await client.request('patchState', { patch });
+    state = r;
+    renderBlocks();
+    syncAvgSelect(state.blocks?.beatRate?.params?.avgS);
+    renderQuartzSettings(state.quartz);
+    log('patchState ok', { bypass: r.bypass, quartz: r.quartz });
+  } catch (e) {
+    log('patchState err', e.message || e);
+    await refreshState();
+  }
+}
+
+async function refreshState() {
+  if (!client) return;
+  state = await client.request('getState');
+  syncAvgSelect(state.blocks?.beatRate?.params?.avgS);
+  renderBlocks();
+  renderQuartzSettings(state.quartz);
+  log('getState', { bypass: state.bypass, enabled: Object.entries(state.blocks || {})
+    .filter(([, b]) => b.enabled).map(([k]) => k) });
+}
+
+async function refreshAll() {
+  if (!client) return;
+  await refreshState();
+  try { renderMetrics(await client.request('getMetrics')); } catch (e) { log('metrics', e.message); }
+  try { renderTiming(await client.request('getTiming')); } catch (e) { log('timing', e.message); }
+  try { renderBeat(await client.request('getBeat')); } catch (e) { log('beat', e.message); }
+  await refreshQuartz();
+  try { renderTimebase(await client.request('getTimebase')); } catch (e) { log('timebase', e.message); }
+  if (caps?.deviceMode) await deviceOp('getDevice');
+  try { renderSpectrum(await client.request('getSpectrum')); } catch (e) { log('spectrum', e.message); }
+  try {
+    const ev = await client.request('getEvents', { limit: 5 });
+    renderEvents(ev.events || []);
+  } catch (e) { log('events', e.message); }
+  try {
+    const er = await client.request('getErrors');
+    renderErrors(er.errors || []);
+  } catch (e) { log('errors', e.message); }
+}
+
+/**
+ * Renders the hello reply into the Device panel.
+ * @param {object} h hello result.
+ */
+function applyHello(h) {
+  caps = h.caps || null;
+  document.getElementById('dFw').textContent = h.fwVersion || '—';
+  document.getElementById('dBoard').textContent = h.board || '—';
+  document.getElementById('dSource').textContent = h.source || '—';
+  document.getElementById('dVidPid').textContent =
+    h.vid != null ? `0x${h.vid.toString(16)}:0x${(h.pid || 0).toString(16)}` : '—';
+  document.getElementById('dCaps').textContent = caps
+    ? `metrics≤${caps.metricsHzMax} beat≤${caps.beatHzMax} timing≤${caps.timingHzMax ?? '—'}` +
+      ` quartz ${caps.quartz ? `≤${caps.quartzHzMax}` : 'no'}` +
+      ` mode ${caps.deviceMode ? 'yes' : 'no'} beats ${caps.beats ? `≤${caps.beatsMax}` : 'no'}` +
+      ` gps ${caps.gps ? 'yes' : 'no'} pps ${caps.pps ? 'yes' : 'no'}` +
+      ` tbLog ${caps.timebaseLog ? `≤${caps.timebaseLogMax}` : 'no'}`
+    : '—';
+  document.getElementById('dLink').textContent = h.link
+    ? `${h.link.kind}${h.link.mtu != null ? ` (MTU ${h.link.mtu})` : ''}` : (client ? client.transport.kind : '—');
+  document.getElementById('dControl').textContent = h.control
+    ? `owner ${h.control.owner ?? 'none'}${h.control.self ? ' (this page)' : ''}, lease ${h.control.leaseMs} ms` : '—';
+  if (caps?.metricsHzMax != null) document.getElementById('subMetrics').max = caps.metricsHzMax;
+  if (caps?.beatHzMax != null) document.getElementById('subBeat').max = caps.beatHzMax;
+  if (caps?.timingHzMax != null) document.getElementById('subTiming').max = caps.timingHzMax;
+  if (caps?.quartzHzMax != null) document.getElementById('subQuartz').max = caps.quartzHzMax;
+  setQuartzControls();
+}
+
+document.querySelectorAll('.tabs button').forEach((btn) => {
+  btn.onclick = () => {
+    document.querySelectorAll('.tabs button').forEach((b) => b.classList.remove('active'));
+    btn.classList.add('active');
+    const tab = btn.getAttribute('data-tab');
+    for (const id of ['metrics', 'timing', 'spectrum']) {
+      document.getElementById(`tab-${id}`).classList.toggle('hidden', id !== tab);
+    }
+  };
+});
+
+/**
+ * Tears the session down after the link ended without a user action (unplug, BLE drop, takeover).
+ * @param {string} reason text for the log.
+ */
+function onLinkLost(reason) {
+  log(reason);
+  calStop(reason);
+  if (client) { client.dispose(); client = null; }
+  setConnected(false);
+}
+
+let takeoverPrompting = false;
+/**
+ * Offers to take control when another link owns the device, and sends claim {takeover:true} on yes.
+ * @param {string} message why control is held elsewhere.
+ * @returns {Promise<boolean>} true when this page now owns control.
+ */
+async function offerTakeover(message) {
+  if (!client || takeoverPrompting) return false;
+  takeoverPrompting = true;
+  const c = client;
+  try {
+    if (!window.confirm(`${message}\n\nTake over control?`)) return false;
+    const r = await c.request('claim', { takeover: true });
+    c.markOwned();
+    log('claim', r);
+    document.getElementById('dControl').textContent = `owner ${r.owner} (this page)`;
+    return true;
+  } catch (e) {
+    log('claim err', e.message || e);
+    return false;
+  } finally {
+    takeoverPrompting = false;
+  }
+}
+
+/**
+ * Handles a notification pushed by the device.
+ * @param {object} m the notification message.
+ */
+function handleNotify(m) {
+  if (m.op === 'beats') log('NOTIFY beats', (m.data?.beats || []).map((b) => `${b.seq}:${b.status}:${fmt(b.uUs, 1)}us`).join(' '));
+  else if (m.op !== 'quartz') log('NOTIFY', m.op); /* quartz at up to 5 Hz would flood the log */
+  if (m.op === 'metrics') renderMetrics(m.data);
+  else if (m.op === 'timing') renderTiming(m.data);
+  else if (m.op === 'beat') renderBeat(m.data);
+  else if (m.op === 'quartz') renderQuartz(m.data);
+  else if (m.op === 'quartzPulse') { if (m.data) mergeQuartzPulses([m.data]); }
+  else if (m.op === 'event') {
+    renderEvents(m.data?.events || []);
+  } else if (m.op === 'error') {
+    const row = m.data;
+    if (row) {
+      const body = document.getElementById('errorsBody');
+      const tr = document.createElement('tr');
+      [row.block, row.reason, row.uptimeMs, row.sampleIndex].forEach((v, i) => {
+        const td = document.createElement('td');
+        td.textContent = String(v); /* device-supplied: textContent only */
+        if (i === 1) td.className = 'bad';
+        tr.appendChild(td);
+      });
+      body.prepend(tr);
+    }
+  }
+}
+
+document.getElementById('btnConnect').onclick = async () => {
+  const kind = document.getElementById('transportSel').value;
+  let transport = null;
+  try {
+    transport = kind === 'ble'
+      ? await Ble.Transport.open({ writeMode: document.getElementById('bleWriteMode').value })
+      : await HidTransport.open();
+    if (!transport) return;
+    if (client) client.dispose();
+    client = new Client(transport);
+    client.onNotify = handleNotify;
+    client.onLinkBusy = (err) => {
+      log('linkBusy:', err.message);
+      offerTakeover(err.message || 'Control is held by another link.');
+    };
+    client.onControlReleased = (to) => {
+      /* Another link took over: tear down like an unplug. */
+      transport.close().catch(() => {});
+      onLinkLost(`Control taken over by ${to}`);
+    };
+    transport.onClose = onLinkLost;
+    setConnected(true);
+    log('connected', transport.name);
+    const h = await client.request('hello');
+    applyHello(h);
+    log('hello', h);
+    if (h.control && h.control.owner && !h.control.self) {
+      const owned = await offerTakeover(`This stand is controlled over ${h.control.owner} by another app.`);
+      if (!owned) {
+        log('control not taken; disconnecting');
+        document.getElementById('btnDisconnect').click();
+        return;
+      }
+    }
+    const p = await client.request('ping', { t: Math.floor(performance.now()) });
+    document.getElementById('dUptime').textContent = `${p.uptimeMs} ms`;
+    await refreshAll();
+  } catch (e) {
+    log('connect error', e.message || e);
+    if (client) { client.dispose(); client = null; }
+    if (transport) { try { await transport.close(); } catch (_) {} }
+    setConnected(false);
+  }
+};
+
+document.getElementById('btnDisconnect').onclick = async () => {
+  calStop('disconnected');
+  try {
+    if (client) {
+      client.onLinkBusy = null; /* the unsubscribe below must not raise a takeover prompt */
+      try {
+        await client.request('subscribe', {
+          metricsHz: 0, beatHz: 0, timingHz: 0, quartzHz: 0, events: false, errors: false, quartzPulses: false,
+          beats: false,
+        });
+      } catch (_) {}
+      const t = client.transport;
+      client.dispose();
+      client = null;
+      await t.close();
+    }
+  } catch (e) { log('disconnect', e.message || e); }
+  setConnected(false);
+  log('disconnected');
+};
+
+document.getElementById('btnHello').onclick = async () => {
+  try {
+    const h = await client.request('hello');
+    applyHello(h);
+    log('hello', h);
+  } catch (e) { log('hello err', e.message || e); }
+};
+
+document.getElementById('btnPing').onclick = async () => {
+  try {
+    const p = await client.request('ping', { t: Math.floor(performance.now()) });
+    document.getElementById('dUptime').textContent = `${p.uptimeMs} ms`;
+    log('ping', p);
+  } catch (e) { log('ping err', e.message || e); }
+};
+
+document.getElementById('btnRefresh').onclick = () => refreshAll().catch((e) => log(e.message || e));
+document.getElementById('btnRefreshState').onclick = () => refreshState().catch((e) => log(e.message || e));
+
+document.getElementById('bypassChk').onchange = async (ev) => {
+  await patchState({ bypass: ev.target.checked });
+};
+document.getElementById('btnBypassOn').onclick = () => patchState({ bypass: true });
+document.getElementById('btnBypassOff').onclick = () => patchState({ bypass: false });
+
+document.getElementById('presetSafe').onclick = async () => {
+  await patchState({
+    bypass: true,
+    blocks: {
+      levelMeter: { enabled: true },
+      noiseFloor: { enabled: true },
+      eventDetect: { enabled: true },
+      beatRate: { enabled: true },
+      eventLog: { enabled: true },
+      spectrum: { enabled: false },
+      gain: { enabled: false },
+      limiter: { enabled: true },
+      filterBank: { enabled: false },
+      firBank: { enabled: false },
+      softGate: { enabled: false },
+      notch: { enabled: false },
+      agc: { enabled: false },
+    },
+  });
+  log('preset: analysis only (spectrum off)');
+};
+
+document.getElementById('presetTiming').onclick = async () => {
+  await patchState({
+    bypass: true,
+    blocks: {
+      spectrum: { enabled: false },
+      softGate: { enabled: false },
+      agc: { enabled: false },
+      firBank: { enabled: false },
+      filterBank: { enabled: false },
+      notch: { enabled: false },
+      gain: { enabled: false },
+    },
+  });
+  log('preset: timing soak (heavy process/FFT off)');
+};
+
+document.getElementById('presetOffProcess').onclick = async () => {
+  const blocks = {};
+  for (const k of PROCESS_BLOCKS) blocks[k] = { enabled: false };
+  blocks.spectrum = { enabled: false };
+  await patchState({ bypass: true, blocks });
+};
+
+document.getElementById('btnMetrics').onclick = async () => {
+  try { renderMetrics(await client.request('getMetrics')); } catch (e) { log(e.message); }
+};
+document.getElementById('btnTiming').onclick = async () => {
+  try { renderTiming(await client.request('getTiming')); } catch (e) { log(e.message); }
+};
+document.getElementById('btnResetTiming').onclick = async () => {
+  try {
+    await client.request('resetTiming');
+    log('timing reset');
+    renderTiming(await client.request('getTiming'));
+  } catch (e) { log(e.message); }
+};
+document.getElementById('avgS').onchange = async (ev) => {
+  await patchState({ blocks: { beatRate: { params: { avgS: Number(ev.target.value) } } } });
+  ev.target.blur();
+};
+document.getElementById('btnLink').onclick = async () => {
+  try { log('getLink ' + JSON.stringify(await client.request('getLink'), null, 2)); } catch (e) { log(e.message); }
+};
+document.getElementById('btnBeat').onclick = async () => {
+  try { renderBeat(await client.request('getBeat')); } catch (e) { log(e.message); }
+};
+document.getElementById('btnSpectrum').onclick = async () => {
+  try { renderSpectrum(await client.request('getSpectrum')); } catch (e) { log(e.message); }
+};
+document.getElementById('btnEvents').onclick = async () => {
+  try {
+    const r = await client.request('getEvents', { limit: 5 });
+    renderEvents(r.events || []);
+  } catch (e) { log(e.message); }
+};
+document.getElementById('btnErrors').onclick = async () => {
+  try {
+    const r = await client.request('getErrors');
+    renderErrors(r.errors || []);
+  } catch (e) { log(e.message); }
+};
+document.getElementById('btnClearErrors').onclick = async () => {
+  try {
+    await client.request('clearErrors');
+    renderErrors([]);
+    log('errors cleared');
+  } catch (e) { log(e.message); }
+};
+
+document.getElementById('btnSub').onclick = async () => {
+  try {
+    const body = {
+      metricsHz: Number(document.getElementById('subMetrics').value) || 0,
+      beatHz: Number(document.getElementById('subBeat').value) || 0,
+      timingHz: Number(document.getElementById('subTiming').value) || 0,
+      quartzHz: Number(document.getElementById('subQuartz').value) || 0,
+      events: document.getElementById('subEvents').value === '1',
+      errors: document.getElementById('subErrors').value === '1',
+      quartzPulses: document.getElementById('subQuartzPulses').value === '1',
+      beats: document.getElementById('subBeats').checked,
+    };
+    const r = await client.request('subscribe', body);
+    document.getElementById('subStatus').textContent =
+      `subscription: metrics ${r.metricsHz} Hz · beat ${r.beatHz} Hz · timing ${r.timingHz ?? 0} Hz · ` +
+      `quartz ${r.quartzHz ?? 0} Hz · events ${r.events} · errors ${r.errors} · pulses ${r.quartzPulses ?? false} · beats ${r.beats ?? false}`;
+    log('subscribe', r);
+  } catch (e) { log('subscribe err', e.message || e); }
+};
+
+document.getElementById('btnSubOff').onclick = async () => {
+  document.getElementById('subMetrics').value = 0;
+  document.getElementById('subBeat').value = 0;
+  document.getElementById('subTiming').value = 0;
+  document.getElementById('subQuartz').value = 0;
+  document.getElementById('subEvents').value = '0';
+  document.getElementById('subErrors').value = '0';
+  document.getElementById('subQuartzPulses').value = '0';
+  document.getElementById('subBeats').checked = false;
+  document.getElementById('btnSub').click();
+};
+
+/* ---------------- Device mode, beats, GPS, timebase log ----------------
+ * Minimal smoke test of the H6 ops (HID_CONTROL_PLANE.md §5.4 to §5.9):
+ * getDevice / setDevice / start / stop, getBeats, getGps, getTimebaseLog.
+ * Everything except the DeviceStatus panel is just dumped to the log.
+ */
+
+/** Renders a DeviceStatus into the Device mode panel. */
+function renderDevice(d) {
+  if (!d) return;
+  const yn = (v) => (v ? 'yes' : 'no');
+  document.getElementById('mMode').textContent = d.mode;
+  document.getElementById('mRunning').textContent = yn(d.running);
+  document.getElementById('mRunReq').textContent = yn(d.runRequested);
+  document.getElementById('mUsb').textContent = yn(d.usbStreaming);
+  document.getElementById('mStream').textContent = d.streamState;
+  document.getElementById('mSaved').textContent = yn(d.saved);
+  document.getElementById('modeSel').value = d.mode;
+}
+
+/** Sends a DeviceStatus op (getDevice / setDevice / start / stop) and renders the result. */
+async function deviceOp(op, extra = {}) {
+  try {
+    const d = await client.request(op, extra);
+    renderDevice(d);
+    log(op, d);
+    return d;
+  } catch (e) {
+    log(`${op} err`, e.code ? `${e.code}: ${e.message}` : (e.message || String(e)));
+    return null;
+  }
+}
+
+/** Sends an op and dumps its result (or error) to the log. */
+async function dumpOp(op, extra = {}) {
+  try {
+    const r = await client.request(op, extra);
+    log(op, r);
+    return r;
+  } catch (e) {
+    log(`${op} err`, e.code ? `${e.code}: ${e.message}` : (e.message || String(e)));
+    return null;
+  }
+}
+
+document.getElementById('btnGetDevice').onclick = () => deviceOp('getDevice');
+document.getElementById('btnSetDevice').onclick = () =>
+  deviceOp('setDevice', { mode: document.getElementById('modeSel').value });
+document.getElementById('btnStart').onclick = () => deviceOp('start');
+document.getElementById('btnStop').onclick = () => deviceOp('stop');
+document.getElementById('btnGetBeats').onclick = () => dumpOp('getBeats', { max: 8 });
+document.getElementById('btnGetGps').onclick = () => dumpOp('getGps');
+document.getElementById('btnGetTbLog').onclick = async () => {
+  /* The log is paged: repeat with offset += entries.length until all are read. */
+  const all = [];
+  let offset = 0;
+  for (let guard = 0; guard < 8; guard++) {
+    const r = await dumpOp('getTimebaseLog', { offset });
+    if (!r) return;
+    all.push(...r.entries);
+    offset += r.entries.length;
+    if (r.entries.length === 0 || offset >= r.total) break;
+  }
+  log('timebase log, all pages', all);
+};
+
+/* ---------------- Quartz timing ----------------
+ * Settings live in getState.quartz and are written with patchState
+ * ({ quartz: { mode, gateS, forkHz, tsMethod, kSigma, runMode } }); the measurement
+ * comes from getQuartz / the `quartz` notify, the pulse list from
+ * getQuartzPulses / the `quartzPulse` notify. See HID_CONTROL_PLANE.md §5.3,
+ * §8.5, §8.6 and docs/handoff/FIRMWARE_HANDOFF.md §5 / §8.
+ */
+const Q_PULSE_ROWS = 16;
+const Q_GATE_PRESETS = ['10', '60', '0'];
+const Q_FORK_HZ = [300, 341.333, 360, 480, 720];
+
+/**
+ * Headline label and user message per motor inhibition status: the handoff §5
+ * "What to show" table, worded as the CLI and OLED word it (docs/QUARTZ_TIMING.md §1).
+ */
+const Q_INHIBITION = {
+  none: { label: 'rate', msg: 'No rate yet: waiting for 3 pulses', cls: '' },
+  no_jump_long_gate: { label: 'rate', msg: 'Rate (no inhibition detected)', cls: 'good' },
+  may_include_inhibition: {
+    label: 'raw rate', cls: 'warn', longerGate: true,
+    msg: 'Raw rate, may include inhibition: use a longer gate',
+  },
+  need_one_more_cycle: { label: 'raw rate', msg: 'Raw rate, inhibition seen once: need one more cycle', cls: 'warn' },
+  correction_pending: {
+    label: 'raw rate', msg: 'Raw rate, 2 inhibition events: corrected at the next pulse', cls: 'warn',
+  },
+  corrected: { label: 'rate with inhibition', msg: 'Corrected for inhibition', cls: 'good' },
+};
+
+/** Badge class per measurement state. */
+const Q_STATE_CLS = {
+  idle: '', waitTimebase: 'warn', unsupportedRate: 'bad', acquiring: 'warn', measuring: 'good', done: 'good',
+};
+
+let quartz = null;     // last DspQuartz
+let qPulses = [];      // recent DspQuartzPulse of measurement qMeasId, newest first
+let qPrevPulses = [];  // the previous measurement's rows, shown until a new pulse
+let qMeasId = null;    // measurementId the pulse list belongs to
+let qPollTimer = null;
+
+/**
+ * Formats a signed rate in s/d with an explicit sign ("+0.2059").
+ * @param {number} v Rate in s/d.
+ * @param {number} [d=4] Decimals.
+ * @returns {string}
+ */
+function fmtRate(v, d = 4) {
+  if (v == null || !Number.isFinite(v)) return '—';
+  return `${v >= 0 ? '+' : '−'}${Math.abs(v).toFixed(d)}`;
+}
+
+/**
+ * @returns {boolean} Whether the device runs the quartz engine (hello caps).
+ */
+function quartzSupported() {
+  return !!caps?.quartz;
+}
+
+/**
+ * Enables the quartz controls when connected to a device with quartz support,
+ * and shows the "no quartz engine" note otherwise.
+ */
+function setQuartzControls() {
+  const on = !!client && quartzSupported();
+  for (const id of ['qMode', 'qGate', 'qRun', 'qGateCustom', 'qForkHz', 'qTs', 'qKSigma', 'btnQRestart']) {
+    document.getElementById(id).disabled = !on;
+  }
+  document.querySelectorAll('#qLongerGate [data-gate]').forEach((b) => { b.disabled = !on; });
+  for (const id of ['btnQRefresh', 'qPoll']) document.getElementById(id).disabled = !client;
+  document.getElementById('qUnsupported').classList.toggle('hidden', !client || !caps || quartzSupported());
+}
+
+/**
+ * Shows the controls of the selected mode only (gate / timestamp / kSigma and
+ * the pulse table for motor, frequency for fork) and dims the panel of the
+ * inactive timing path: the beat panel outside mechanical mode, the quartz
+ * readout in mechanical mode.
+ * @param {string} mode Active quartz mode.
+ */
+function applyQuartzMode(mode) {
+  document.querySelectorAll('#quartzPanel .q-motor').forEach((el) => el.classList.toggle('hidden', mode !== 'motor'));
+  document.querySelectorAll('#quartzPanel .q-fork').forEach((el) => el.classList.toggle('hidden', mode !== 'fork'));
+  const custom = mode === 'motor' && document.getElementById('qGate').value === 'custom';
+  document.getElementById('qGateCustomWrap').classList.toggle('hidden', !custom);
+  document.getElementById('beatPanel').classList.toggle('dim', mode !== 'mechanical');
+  document.getElementById('qBody').classList.toggle('dim', mode === 'mechanical');
+}
+
+/**
+ * Sets a control's value unless the user is editing it.
+ * @param {string} id Element id.
+ * @param {string} value New value.
+ */
+function setIfIdle(id, value) {
+  const el = document.getElementById(id);
+  if (document.activeElement !== el) el.value = value;
+}
+
+/**
+ * Shows the quartz settings from getState / patchState (state.quartz).
+ * @param {object|undefined} qs QuartzState, absent on builds without quartz.
+ */
+function renderQuartzSettings(qs) {
+  if (!qs) {
+    applyQuartzMode('mechanical');
+    return;
+  }
+  setIfIdle('qMode', qs.mode);
+  const gate = String(qs.gateS);
+  /* Leave the gate alone while the custom value is being typed. */
+  if (document.activeElement !== document.getElementById('qGateCustom')) {
+    if (Q_GATE_PRESETS.includes(gate)) {
+      setIfIdle('qGate', gate);
+    } else {
+      setIfIdle('qGate', 'custom');
+      setIfIdle('qGateCustom', gate);
+    }
+  }
+  const fork = Q_FORK_HZ.find((f) => Math.abs(f - qs.forkHz) < 0.01);
+  if (fork != null) setIfIdle('qForkHz', String(fork));
+  setIfIdle('qTs', qs.tsMethod);
+  setIfIdle('qKSigma', String(qs.kSigma));
+  setIfIdle('qRun', qs.runMode || 'single');
+  applyQuartzMode(qs.mode);
+}
+
+/**
+ * Sends one quartz settings patch; the reply refreshes the whole state.
+ * A change that restarts the measurement gives it a new measurementId, which
+ * clears the pulse table (useQuartzMeasurement).
+ * @param {object} q Partial QuartzState.
+ */
+async function patchQuartz(q) {
+  await patchState({ quartz: q });
+  await refreshQuartz();
+}
+
+/**
+ * Shows a DspQuartz snapshot: headline, state badge, calibration warning,
+ * §5 status, §8 hints, gate progress and the mode details.
+ *
+ * Motor mode in `repeat` (the default run mode) is shown like the OLED: once
+ * a measurement has completed (`headline === 'last'`), the headline, its
+ * label, the status and the badge describe that last complete result and
+ * stay steady; the running measurement only moves the progress line and the
+ * "current run" details. Before the first result (and in `single` /
+ * `continuous`) everything follows the running measurement.
+ * @param {object} q DspQuartz.
+ */
+function renderQuartz(q) {
+  if (!q) return;
+  quartz = q;
+  if (useQuartzMeasurement(q.measurementId) && !qPulses.length) renderQuartzPulses();
+  applyQuartzMode(q.mode);
+  setIfIdle('qMode', q.mode);
+  if (q.runMode) setIfIdle('qRun', q.runMode);
+
+  const m = q.motor, l = q.lcd, f = q.fork;
+  const last = m && q.headline === 'last' && q.last ? q.last : null;
+  /* The result the headline describes: the last complete one, or the running one. */
+  const shownInhib = last ? last.inhibition : m?.inhibition;
+  const inh = m ? (Q_INHIBITION[shownInhib] || Q_INHIBITION.none) : null;
+  const rateEl = document.getElementById('qRate');
+  rateEl.innerHTML = `${q.rateValid ? fmtRate(q.rateSDay) : '—'} <span class="unit">s/d</span>`;
+  rateEl.classList.toggle('uncal', q.rateValid && !q.calibrated);
+
+  const badge = document.getElementById('qBadge');
+  if (last) {
+    badge.textContent = `result ${q.completedRuns}`;
+    badge.className = 'badge good';
+  } else {
+    badge.textContent = q.state;
+    badge.className = `badge ${Q_STATE_CLS[q.state] || ''}`.trim();
+  }
+
+  const what = q.mode === 'motor' ? (inh?.label || 'rate')
+    : q.mode === 'lcd' ? 'LCD rate (oscillator)' : q.mode === 'fork' ? 'fork rate' : 'quartz idle';
+  const lastNote = last
+    ? ` · ${fmt(last.elapsedS, 1)} s, ${last.pulses} pulses` +
+      (last.inhibitionPeriodS ? `, inhibition every ${fmt(last.inhibitionPeriodS, 0)} s` : '')
+    : '';
+  document.getElementById('qRateLabel').textContent =
+    `${what}${lastNote} · + = gaining, − = losing` +
+    `${q.calibrated ? ` · calibrated (${q.calSource}, ${fmt(q.calPpm, 3)} ppm)` : ''}`;
+  document.getElementById('qUncal').classList.toggle('hidden', q.mode === 'mechanical' || q.calibrated);
+
+  const status = document.getElementById('qStatus');
+  status.textContent = m ? inh.msg : '';
+  status.className = `q-status ${m ? inh.cls : ''}`.trim();
+  const valid = last ? last.rateValid : m?.valid;
+  document.getElementById('qLongerGate').classList.toggle('hidden', !(m && valid && inh.longerGate));
+  /* The running measurement's reason only matters before there is a result. */
+  document.getElementById('qReason').textContent = last ? ''
+    : (q.reason ? `${q.state}: ${q.reason}` : '') +
+      (m?.rebuilding ? `${q.reason ? ' · ' : ''}refitting… (rates are the last good result)` : '');
+
+  renderQuartzProgress(q);
+
+  const hints = [];
+  if (m?.hintClipped) {
+    hints.push(['bad', 'Signal clipping: open JP1 (×1 gain). Timing still works, but pulse-shape estimates do not.']);
+  }
+  if (m?.hintWeakSignal) {
+    hints.push(['warn', 'Weak signal: reposition the watch (closer to the coil). Per-pulse jitter exceeds 2 µs below ≈30 µV; the rate still converges over 60 s.']);
+  }
+  if (m?.extraPulses) {
+    hints.push(['warn', `${m.extraPulses} detection / correction pulse(s) logged (fault indication; they are not timed).`]);
+  }
+  if (l?.clipped) hints.push(['bad', 'Signal clipping on the capacitive channel: open JP2 (×1 gain).']);
+  if (f?.clipped) hints.push(['bad', 'Signal clipping: open JP1 (×1 gain).']);
+  if (q.sampleLossRestarts) {
+    hints.push(['warn', `${q.sampleLossRestarts} restart(s) after capture sample loss: reduce host / DSP load.`]);
+  }
+  document.getElementById('qHints').innerHTML =
+    hints.map(([cls, t]) => `<p class="hint ${cls}">${t}</p>`).join('');
+
+  renderQuartzDetails(q);
+}
+
+/**
+ * The motor gate progress line: how far the running measurement is towards
+ * its gate (time gate, or the second inhibition event), and what happens
+ * there (the next result in `repeat`).
+ * @param {object} q DspQuartz.
+ */
+function renderQuartzProgress(q) {
+  const wrap = document.getElementById('qProgressWrap');
+  const m = q.motor;
+  if (q.mode !== 'motor' || !m) { wrap.classList.add('hidden'); return; }
+  wrap.classList.remove('hidden');
+  const run = q.runMode || 'single';
+  let frac = 0, text;
+  if (run === 'continuous') {
+    frac = 1;
+    text = `continuous · ${fmt(q.elapsedS, 1)} s, ${m.pulses} pulses`;
+  } else if (q.state === 'done') {
+    frac = 1;
+    text = 'done (single): restart for a new measurement';
+  } else {
+    const head = run === 'repeat' ? 'next result' : 'gate';
+    if (q.gateS > 0) {
+      frac = Math.min(1, q.elapsedS / q.gateS);
+      text = `${head}: ${fmt(q.elapsedS, 1)} / ${fmt(q.gateS, 0)} s · ${m.pulses} pulses`;
+    } else {
+      frac = Math.min(1, m.events / 2);
+      text = `${head}: after 2 inhibition events (seen ${m.events}) · ` +
+        `${fmt(q.elapsedS, 1)} s, ${m.pulses} pulses`;
+    }
+  }
+  document.getElementById('qProgressBar').style.width = `${(frac * 100).toFixed(0)}%`;
+  document.getElementById('qProgress').textContent = text;
+}
+
+/**
+ * Fills the detail key/value grid for the active mode.
+ * @param {object} q DspQuartz.
+ */
+function renderQuartzDetails(q) {
+  const m = q.motor, l = q.lcd, f = q.fork;
+  const common = [
+    ['elapsed', `${fmt(q.elapsedS, 1)} s`],
+    ['sourceHz / timebase', `${q.sourceHz} / ${q.timebaseOk ? 'ok' : 'unverified'}`, q.timebaseOk ? 'good' : 'warn'],
+    ['calibration', q.calibrated ? `${fmt(q.calPpm, 3)} ppm (${q.calSource})` : 'none (UNCALIBRATED)', q.calibrated ? 'good' : 'bad'],
+  ];
+  let title = 'details', rows = [];
+  if (m) {
+    title = 'motor (stepper)';
+    /* Board-clock value next to a calibrated one (identical when uncalibrated). */
+    const uncal = (raw) => (q.calibrated ? ` (uncal ${fmtRate(raw)})` : '');
+    const last = q.last;
+    if (last) {
+      rows.push(
+        ['§', `last result (${q.completedRuns} completed)`],
+        ['rate with inhibition', last.rateValid ? `${fmtRate(last.rateSDay)} s/d` : '—'],
+        ['rate without (raw)', last.rateValid ? `${fmtRate(last.rateWithoutSDay)} s/d` : '—'],
+        ['inhibition', `${last.inhibition}${last.inhibitionPeriodS ? ` · every ${fmt(last.inhibitionPeriodS, 0)} s` : ''}`,
+          (Q_INHIBITION[last.inhibition] || {}).cls],
+        ['length / pulses', `${fmt(last.elapsedS, 1)} s / ${last.pulses}`],
+        ['ended', last.reason || '—'],
+        ['§', 'current run (provisional)'],
+      );
+    }
+    rows = rows.concat([
+      ['rate with inhibition', m.valid ? `${fmtRate(m.rateWithSDay)} s/d${uncal(m.rateWithUncalSDay)}` : '—'],
+      ['rate without (raw)', m.valid ? `${fmtRate(m.rateWithoutSDay)} s/d${uncal(m.rateWithoutUncalSDay)}` : '—'],
+      ['inhibition status', m.inhibition, (Q_INHIBITION[m.inhibition] || {}).cls],
+      ['inhibition period', m.inhibitionPeriodValid ? `${fmt(m.inhibitionPeriodS, 1)} s`
+        : m.events === 0 && m.noJumpSpanS ? `not yet seen (span ${fmt(m.spanS, 0)} / ${fmt(m.noJumpSpanS, 0)} s)` : 'not yet seen'],
+      ['inhibition events', `${m.events} (cycles used ${m.cyclesUsed}; jump > ${fmt(m.jumpThresholdUs, 0)} µs)`],
+      ['jump last', m.jumpLastUs ? `${fmt(m.jumpLastUs, 1)} µs · n = ${m.jumpLastN} @ 8192 Hz` : '—'],
+      ['jump mean', m.jumpMeanUs ? `${fmt(m.jumpMeanUs, 1)} µs · n = ${m.jumpMeanN}` : '—'],
+      ['pulses (fit)', `${m.pulses} (${m.fitPulses})`],
+      ['step', m.stepS ? `${fmt(m.stepS, 1)} s` : '—'],
+      ['span', `${fmt(m.spanS, 1)} s`],
+      ['residual (jitter)', `${fmt(m.residualRmsUs, 2)} µs rms`, m.residualRmsUs > 2 ? 'warn' : ''],
+      ['polarity offset', `${fmt(m.polarityOffsetUs, 2)} µs`],
+      ['peak SNR', fmt(m.peakSnr, 1), m.hintWeakSignal ? 'warn' : m.peakSnr ? 'good' : ''],
+      ['noise σ / threshold', `${fmt(m.noiseSigma, 0)} / ${fmt(m.threshold, 0)} codes`],
+      ['extra / gated pulses', `${fmt(m.extraPulses, 0)} / ${fmt(m.gatedPulses ?? 0, 0)}`, m.extraPulses ? 'warn' : ''],
+      ['timed lobe', m.secondLobe ? 'second' : 'first (reference)'],
+      ['clipped (pulses)', m.clipped ? `yes (${m.clippedPulses})` : 'no', m.clipped ? 'bad' : 'good'],
+      ['gate / run / ts / kSigma', `${q.gateS ? `${q.gateS} s` : 'until 2 events'} / ${q.runMode || 'single'} / ${q.tsMethod} / ${q.kSigma}`],
+    ]);
+  } else if (l) {
+    title = 'LCD';
+    rows = [
+      ['status', l.status, l.status === 'tracking' ? 'good' : l.status === 'unsupported_rate' ? 'bad' : 'warn'],
+      ['rate', l.valid ? `${fmtRate(l.rateSDay)} s/d` : '—'],
+      ['rate uncal', l.valid ? `${fmtRate(l.rateUncalSDay)} s/d` : '—'],
+      ['pattern f0', l.f0Hz ? `${l.f0Hz} Hz` : '—'],
+      ['harmonics k', l.harmonics?.length ? l.harmonics.join(', ') : '—'],
+      ['phase blocks', fmt(l.blocks, 0)],
+      ['retries', fmt(l.retries, 0), l.retries ? 'warn' : ''],
+      ['clipped', l.clipped ? 'yes' : 'no', l.clipped ? 'bad' : 'good'],
+      ['note', 'LCD cannot see inhibition'],
+    ];
+  } else if (f) {
+    title = 'tuning fork';
+    rows = [
+      ['rate', f.valid ? `${fmtRate(f.rateSDay)} s/d` : '—'],
+      ['rate uncal', f.valid ? `${fmtRate(f.rateUncalSDay)} s/d` : '—'],
+      ['nominal', `${fmt(f.fNomHz, 3)} Hz`],
+      ['phase blocks', fmt(f.blocks, 0)],
+      ['clipped', f.clipped ? 'yes' : 'no', f.clipped ? 'bad' : 'good'],
+    ];
+  }
+  if (q.mode === 'mechanical') rows = [['mode', 'mechanical: see Beat / timing']];
+  else rows = rows.concat(common);
+  document.getElementById('qDetailTitle').textContent = title;
+  fillKv(document.getElementById('qKv'), rows);
+}
+
+/**
+ * Switches the pulse list to measurement {@code id} when it is newer than
+ * the current one (ids grow by one per restart and wrap at 2^32), dropping
+ * the old rows.
+ * @param {number} id measurementId seen in a snapshot or pulse.
+ * @returns {boolean} False when {@code id} is older (a stale reply): ignore it.
+ */
+function useQuartzMeasurement(id) {
+  if (id == null || id === qMeasId) return true;
+  if (qMeasId != null && ((id - qMeasId) >>> 0) >= 0x80000000) return false;
+  qMeasId = id;
+  /* Keep the finished measurement's rows on screen until the new one has a
+   * pulse (repeat restarts every gate; the table must not blank each time). */
+  if (qPulses.length) qPrevPulses = qPulses;
+  qPulses = [];
+  return true;
+}
+
+/**
+ * Merges pulses into the recent-pulse list, keyed by (measurementId,
+ * sequence), newest first. A pulse of a newer measurement drops the old rows;
+ * one of an older measurement is ignored.
+ * @param {object[]} list DspQuartzPulse entries, any order.
+ */
+function mergeQuartzPulses(list) {
+  for (const p of list) {
+    if (!useQuartzMeasurement(p.measurementId)) continue;
+    const i = qPulses.findIndex((x) => x.sequence === p.sequence);
+    if (i >= 0) qPulses[i] = p; /* newer data, e.g. the group has closed since */
+    else qPulses.push(p);
+  }
+  qPulses.sort((a, b) => b.sequence - a.sequence);
+  qPulses = qPulses.slice(0, Q_PULSE_ROWS);
+  renderQuartzPulses();
+}
+
+/** Renders the recent-pulse table (Δt = time since the previous listed pulse). */
+function renderQuartzPulses() {
+  const body = document.getElementById('qPulsesBody');
+  const rows = qPulses.length ? qPulses : qPrevPulses;
+  const cls = qPulses.length ? '' : ' class="prev-run"';
+  body.innerHTML = rows.length
+    ? rows.map((p, i) => {
+      const prev = rows[i + 1];
+      const dt = prev && prev.sequence === p.sequence - 1 ? (p.tS - prev.tS).toFixed(6) : '—';
+      const flags = [p.clipped ? 'clip' : '', p.extras ? `+${p.extras}` : '', p.closed ? '' : 'open']
+        .filter(Boolean).join(' ');
+      return `<tr${cls}><td>${p.sequence}</td><td>${p.tS.toFixed(6)}</td><td>${dt}</td>` +
+        `<td>${p.polarity > 0 ? '+' : '−'}</td><td>${fmt(p.snr, 1)}</td>` +
+        `<td class="${p.clipped || p.extras ? 'bad' : ''}">${flags}</td></tr>`;
+    }).join('')
+    : '<tr><td colspan="6">none</td></tr>';
+}
+
+/**
+ * Fetches getQuartz, and getQuartzPulses in motor mode.
+ */
+async function refreshQuartz() {
+  if (!client) return;
+  try {
+    renderQuartz(await client.request('getQuartz'));
+    if (quartz?.mode === 'motor') {
+      const r = await client.request('getQuartzPulses', { max: caps?.quartzPulsesMax || 8 });
+      mergeQuartzPulses(r.pulses || []);
+    }
+  } catch (e) { log('quartz', e.message || e); }
+}
+
+/**
+ * Starts or stops the 1 s getQuartz poll.
+ * @param {boolean} on Poll when true.
+ */
+function setQuartzPoll(on) {
+  if (qPollTimer) { clearInterval(qPollTimer); qPollTimer = null; }
+  document.getElementById('qPoll').checked = on;
+  if (on) qPollTimer = setInterval(() => { refreshQuartz(); }, 1000);
+}
+
+document.getElementById('qMode').onchange = (ev) => patchQuartz({ mode: ev.target.value });
+document.getElementById('qGate').onchange = (ev) => {
+  const v = ev.target.value;
+  if (v === 'custom') {
+    applyQuartzMode('motor');
+    document.getElementById('qGateCustom').focus();
+    return;
+  }
+  patchQuartz({ gateS: Number(v) });
+};
+document.getElementById('qGateCustom').onchange = (ev) => {
+  const v = Number(ev.target.value);
+  if (!Number.isFinite(v) || v < 3 || v > 960) { log('gate must be 3..960 s'); return; }
+  patchQuartz({ gateS: v });
+};
+document.getElementById('qForkHz').onchange = (ev) => patchQuartz({ forkHz: Number(ev.target.value) });
+document.getElementById('qTs').onchange = (ev) => patchQuartz({ tsMethod: ev.target.value });
+document.getElementById('qRun').onchange = (ev) => patchQuartz({ runMode: ev.target.value });
+document.getElementById('qKSigma').onchange = (ev) => {
+  const v = Number(ev.target.value);
+  if (!Number.isFinite(v) || v < 4 || v > 20) { log('kSigma must be 4..20'); return; }
+  patchQuartz({ kSigma: v });
+};
+document.querySelectorAll('#qLongerGate [data-gate]').forEach((btn) => {
+  btn.onclick = () => patchQuartz({ gateS: Number(btn.getAttribute('data-gate')) });
+});
+document.getElementById('btnQRestart').onclick = async () => {
+  try {
+    renderQuartz(await client.request('quartzRestart'));
+    log('quartz restarted');
+  } catch (e) { log('quartzRestart err', e.message || e); }
+};
+document.getElementById('btnQRefresh').onclick = () => refreshQuartz();
+document.getElementById('qPoll').onchange = (ev) => setQuartzPoll(ev.target.checked);
+
+/* ---------------- Timebase calibration ----------------
+ * Same method as scripts/calibrate_timebase.py: poll getTime, stamp each
+ * reply with the round-trip midpoint of this computer's wall clock
+ * (Date.now, NTP-disciplined by the OS), keep the lowest-RTT sample per
+ * bucket, and fit device_us = a + b * host_us; ppm = (b - 1) * 1e6.
+ * performance.now() measures the RTT (fine resolution) and detects wall-clock
+ * steps; it is not used as the reference because on macOS / Windows it runs
+ * from an undisciplined counter.
+ */
+const S_PER_DAY_PER_PPM = 0.0864;
+const CAL_STEP_LIMIT_MS = 20;
+let cal = null;      // running or finished measurement
+let calFitResult = null;
+
+function renderTimebase(tb) {
+  if (!tb) return;
+  const date = tb.dateUnix ? new Date(tb.dateUnix * 1000).toISOString().slice(0, 16).replace('T', ' ') : '—';
+  const rows = [
+    ['in effect', `${fmt(tb.ppm, 3)} ppm`, tb.source === 'none' ? 'warn' : 'good'],
+    ['source', tb.source],
+    ['stored', `${fmt(tb.calPpm, 3)} ppm (${tb.calSource})`],
+    ['saved to flash', tb.saved ? 'yes' : 'no', tb.saved ? 'good' : 'warn'],
+    ['measured', date],
+    ['duration', tb.durationS ? `${tb.durationS} s` : '—'],
+    ['rate effect', `${fmt(tb.ppm * S_PER_DAY_PER_PPM, 3)} s/d`],
+  ];
+  if (tb.logDeltaPpm != null) {
+    rows.push(['log threshold', `${fmt(tb.logDeltaPpm, 3)} ppm`]);
+    rows.push(['log write pending', tb.logPending ? 'yes' : 'no', tb.logPending ? 'warn' : '']);
+  }
+  if (tb.pps?.enabled) {
+    rows.push(['GPS PPS', tb.pps.locked ? 'locked' : 'searching', tb.pps.locked ? 'good' : 'warn']);
+    rows.push(['PPS ppm', fmt(tb.pps.ppm, 4)]);
+    rows.push(['PPS window / good / rej', `${tb.pps.window} / ${tb.pps.good} / ${tb.pps.rejects}`]);
+    if (tb.gps?.enabled) rows.push(['PPS ignored (no fix)', fmt(tb.pps.noFix, 0)]);
+  }
+  if (tb.gps?.enabled) {
+    const g = tb.gps;
+    const fixTxt = g.ageMs < 0 ? 'no NMEA data' : g.fix ? `fix (q${g.quality})` : 'no fix';
+    rows.push(['GPS NMEA', fixTxt, g.fix ? 'good' : g.ageMs < 0 ? 'bad' : 'warn']);
+    rows.push(['satellites / HDOP', `${g.sats} / ${g.hdop ? fmt(g.hdop, 2) : '—'}`]);
+    rows.push(['GPS UTC', g.utcUnix ? new Date(g.utcUnix * 1000).toISOString().slice(0, 19).replace('T', ' ') : '—']);
+    rows.push(['NMEA ok / err / overrun', `${g.sentences} / ${g.errors} / ${g.overruns}`,
+      g.errors || g.overruns ? 'warn' : '']);
+  }
+  fillKv(document.getElementById('tbKv'), rows);
+}
+
+async function timebaseOp(op, extra = {}) {
+  try {
+    const tb = await client.request(op, extra);
+    renderTimebase(tb);
+    log(op, { ppm: tb.ppm, source: tb.source, saved: tb.saved });
+    return tb;
+  } catch (e) {
+    const msg = e.code === 'busy' ? 'close the audio stream (stop recording) before saving'
+      : (e.message || String(e));
+    log(`${op} err`, msg);
+    setCalStatus(`${op}: ${msg}`, 'bad');
+    return null;
+  }
+}
+
+function setCalStatus(text, cls = '') {
+  const el = document.getElementById('calStatus');
+  el.textContent = text;
+  el.className = `hint ${cls}`.trim();
+}
+
+/** Lowest-RTT sample in each bucketS slice of host time. */
+function calSelect(samples, bucketS) {
+  if (!samples.length) return [];
+  const t0 = samples[0].hostMs;
+  const best = new Map();
+  for (const s of samples) {
+    const k = Math.floor((s.hostMs - t0) / (bucketS * 1000));
+    const b = best.get(k);
+    if (!b || s.rttMs < b.rttMs) best.set(k, s);
+  }
+  return [...best.keys()].sort((a, b) => a - b).map((k) => best.get(k));
+}
+
+/** Least-squares slope of device µs against host µs (values centred first). */
+function calFit(points) {
+  const n = points.length;
+  if (n < 3) return null;
+  const h0 = points[0].hostMs, d0 = points[0].devUs;
+  const xs = points.map((p) => (p.hostMs - h0) * 1000);
+  const ys = points.map((p) => p.devUs - d0);
+  const xbar = xs.reduce((a, b) => a + b, 0) / n;
+  const ybar = ys.reduce((a, b) => a + b, 0) / n;
+  let sxx = 0, sxy = 0;
+  for (let i = 0; i < n; i++) {
+    sxx += (xs[i] - xbar) ** 2;
+    sxy += (xs[i] - xbar) * (ys[i] - ybar);
+  }
+  if (sxx <= 0) return null;
+  const b = sxy / sxx, a = ybar - b * xbar;
+  let rss = 0;
+  for (let i = 0; i < n; i++) rss += (ys[i] - (a + b * xs[i])) ** 2;
+  const sigma = Math.sqrt(rss / (n - 2));
+  return {
+    ppm: (b - 1) * 1e6,
+    stderrPpm: sigma / Math.sqrt(sxx) * 1e6,
+    residUs: Math.sqrt(rss / n),
+    points: n,
+    spanS: (xs[n - 1] - xs[0]) / 1e6,
+  };
+}
+
+async function calSample() {
+  const p0 = performance.now(), w0 = Date.now();
+  const r = await client.request('getTime', {}, 2000);
+  const p1 = performance.now(), w1 = Date.now();
+  return { hostMs: (w0 + w1) / 2, devUs: r.tUs, rttMs: p1 - p0, wallMinusPerf: w1 - p1 };
+}
+
+function renderCalResult(fit, final) {
+  const el = document.getElementById('calResult');
+  if (!fit) { el.textContent = '—'; return; }
+  el.innerHTML = `${fit.ppm >= 0 ? '+' : ''}${fit.ppm.toFixed(3)} ppm ` +
+    `<span class="sub">± ${fit.stderrPpm.toFixed(3)} · ${(fit.ppm * S_PER_DAY_PER_PPM).toFixed(3)} s/d · ` +
+    `${fit.points} pts over ${Math.round(fit.spanS)} s${final ? '' : ' (running)'}</span>`;
+}
+
+function calStop(reason) {
+  if (cal && cal.running) {
+    cal.running = false;
+    cal.stopReason = reason;
+  }
+}
+
+async function calRun() {
+  const durationS = Math.max(120, Number(document.getElementById('calDuration').value) * 60 || 1800);
+  const intervalS = Math.max(0.5, Number(document.getElementById('calInterval').value) || 2);
+  const bucketS = Math.max(5, Number(document.getElementById('calBucket').value) || 30);
+  cal = { running: true, samples: [], startPerf: performance.now(), prevOffset: null,
+          hiddenSeen: false, stopReason: null, timeouts: 0 };
+  calFitResult = null;
+  document.getElementById('btnCalStart').disabled = true;
+  document.getElementById('btnCalStop').disabled = false;
+  document.getElementById('btnCalApply').disabled = true;
+  renderCalResult(null);
+  log('calibration start', { durationS, intervalS, bucketS });
+
+  const bar = document.getElementById('calBar');
+  while (cal.running && client) {
+    const elapsedS = (performance.now() - cal.startPerf) / 1000;
+    if (elapsedS >= durationS) break;
+    bar.style.width = `${(100 * elapsedS / durationS).toFixed(1)}%`;
+    try {
+      const s = await calSample();
+      if (cal.prevOffset != null && Math.abs(s.wallMinusPerf - cal.prevOffset) > CAL_STEP_LIMIT_MS) {
+        log('calibration: wall clock stepped', (s.wallMinusPerf - cal.prevOffset).toFixed(1), 'ms; restarting');
+        cal.samples = [];
+        cal.startPerf = performance.now();
+      }
+      cal.prevOffset = s.wallMinusPerf;
+      cal.samples.push(s);
+    } catch (e) {
+      cal.timeouts++;
+    }
+    const fit = calFit(calSelect(cal.samples, bucketS));
+    renderCalResult(fit, false);
+    const warn = cal.hiddenSeen ? ' Tab was hidden: sampling may have been throttled.' : '';
+    setCalStatus(`${Math.round(elapsedS)} / ${durationS} s · ${cal.samples.length} samples` +
+      (cal.timeouts ? ` · ${cal.timeouts} timeouts` : '') + warn, cal.hiddenSeen ? 'warn' : '');
+    await new Promise((r) => setTimeout(r, intervalS * 1000));
+  }
+
+  const stopped = cal.stopReason;
+  cal.running = false;
+  document.getElementById('btnCalStop').disabled = true;
+  document.getElementById('btnCalStart').disabled = !client;
+  const kept = calSelect(cal.samples, bucketS);
+  const fit = calFit(kept);
+  renderCalResult(fit, true);
+  if (!fit || fit.spanS < 60) {
+    setCalStatus(`Not enough data${stopped ? ` (${stopped})` : ''}. Run at least a few minutes.`, 'bad');
+    return;
+  }
+  bar.style.width = stopped ? bar.style.width : '100%';
+  calFitResult = fit;
+  document.getElementById('btnCalApply').disabled = !client;
+  const rtts = cal.samples.map((s) => s.rttMs).sort((a, b) => a - b);
+  const med = rtts[Math.floor(rtts.length / 2)];
+  let msg = `${stopped ? `Stopped early (${stopped}). ` : 'Done. '}` +
+    `RTT min ${rtts[0].toFixed(2)} / median ${med.toFixed(2)} ms; residual ${Math.round(fit.residUs)} µs.`;
+  let cls = 'good';
+  if (fit.stderrPpm > 0.5) { msg += ' Uncertainty > 0.5 ppm: run longer.'; cls = 'warn'; }
+  if (cal.hiddenSeen) { msg += ' Tab was hidden during the run.'; cls = 'warn'; }
+  setCalStatus(msg + ' Apply sends it to the device (RAM); then Save to flash.', cls);
+  log('calibration result', { ppm: fit.ppm, stderrPpm: fit.stderrPpm, points: fit.points, spanS: fit.spanS });
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden && cal?.running) cal.hiddenSeen = true;
+});
+
+document.getElementById('btnTbRefresh').onclick = () => timebaseOp('getTimebase');
+document.getElementById('btnTbSave').onclick = () => timebaseOp('saveTimebase');
+document.getElementById('btnTbClear').onclick = () => timebaseOp('clearTimebase');
+document.getElementById('btnTbSet').onclick = () => {
+  const ppm = Number(document.getElementById('tbManualPpm').value);
+  if (!Number.isFinite(ppm) || Math.abs(ppm) > 1000) {
+    setCalStatus('ppm must be between -1000 and 1000', 'bad');
+    return;
+  }
+  timebaseOp('setTimebase', { ppm, source: 'manual' });
+};
+document.getElementById('btnCalStart').onclick = () => {
+  calRun().catch((e) => { log('calibration err', e.message || e); calStop('error'); });
+};
+document.getElementById('btnCalStop').onclick = () => calStop('stopped by user');
+document.getElementById('btnCalApply').onclick = async () => {
+  if (!calFitResult) return;
+  const tb = await timebaseOp('setTimebase', {
+    ppm: Number(calFitResult.ppm.toFixed(3)),
+    source: 'ntp',
+    dateUnix: Math.floor(Date.now() / 1000),
+    durationS: Math.round(calFitResult.spanS),
+  });
+  if (tb) setCalStatus(`Applied ${tb.calPpm.toFixed(3)} ppm (RAM). Press Save to flash to keep it.`, 'good');
+};
+
+document.getElementById('btnClearLog').onclick = () => { logEl.textContent = ''; };
+
+/** Probe panel wiring. */
+const probeOut = document.getElementById('probeOut');
+const probeButtons = ['btnProbe', 'btnThroughput'].map((id) => document.getElementById(id));
+let lastProbe = {};
+/**
+ * Runs a probe task with the probe buttons disabled and shows the merged report.
+ * @param {string} key report key for the result (null merges the result into the report).
+ * @param {function(function(string): void): Promise<object>} task the work; receives a status callback.
+ */
+async function runProbeTask(key, task) {
+  for (const b of probeButtons) b.disabled = true;
+  const status = (t) => { probeOut.textContent = `${JSON.stringify(lastProbe, null, 2)}
+
+${t}`; };
+  try {
+    status('running...');
+    const r = await task(status);
+    if (key) lastProbe = { ...lastProbe, [key]: r }; else lastProbe = r;
+  } catch (e) {
+    log('probe error', e.message || e);
+    lastProbe = { ...lastProbe, error: String(e.message || e) };
+  } finally {
+    probeOut.textContent = JSON.stringify(lastProbe, null, 2);
+    for (const b of probeButtons) b.disabled = false;
+  }
+}
+document.getElementById('btnProbe').onclick = () => runProbeTask(null,
+  () => Ble.probe(client, document.getElementById('bleWriteMode').value));
+document.getElementById('btnThroughput').onclick = () => runProbeTask('throughput',
+  (status) => Ble.throughput(client, document.getElementById('bleWriteMode').value, status));
+document.getElementById('btnProbeCopy').onclick = async () => {
+  try {
+    await navigator.clipboard.writeText(probeOut.textContent);
+    log('probe report copied');
+  } catch (e) {
+    const range = document.createRange();
+    range.selectNodeContents(probeOut);
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+    log('clipboard unavailable; report selected, press Ctrl/Cmd+C');
+  }
+};
+
+{
+  const sel = document.getElementById('transportSel');
+  if (!navigator.hid && navigator.bluetooth) sel.value = 'ble';
+}
+
+renderBlocks();
+renderQuartzPulses();
+applyQuartzMode('mechanical');
+setConnected(false);
+log('Ready. Choose USB (WebHID) or Bluetooth and connect a Timegrapher.');
+  </script>
+</body>
+</html>

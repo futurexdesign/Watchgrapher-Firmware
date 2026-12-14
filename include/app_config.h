@@ -22,8 +22,12 @@
 
 #define APP_SAMPLE_RATE_HZ          48000u
 #define APP_CHANNELS                1u
-#define APP_BYTES_PER_SAMPLE        2u
+/** USB / ring sample width: signed 24-bit PCM in a 32-bit container (USB packs 3 LE bytes). */
+#define APP_BYTES_PER_SAMPLE        3u
 #define APP_SAMPLES_PER_MS          (APP_SAMPLE_RATE_HZ / 1000u) /* 48 */
+/** Full-scale positive peak for signed 24-bit PCM. */
+#define APP_PCM24_FULL_SCALE        8388607
+#define APP_PCM24_MIN               (-8388608)
 
 #define APP_RING_CAPACITY           8192u
 #define APP_RING_PREFILL_SAMPLES    960u  /* ~20 ms cushion before USB drain */
@@ -43,18 +47,19 @@
 #error "ADC_OVERSAMPLE must be >= 1"
 #endif
 #define APP_ADC_RAW_RATE_HZ \
-  (APP_SAMPLE_RATE_HZ * (uint32_t)ADC_OVERSAMPLE)
+  (APP_SAMPLE_RATE_HZ * static_cast<uint32_t>(ADC_OVERSAMPLE))
 #define APP_ADC_DMA_BUF_RAW_SAMPLES \
-  (APP_ADC_DMA_BUF_SAMPLES * (uint32_t)ADC_OVERSAMPLE)
+  (APP_ADC_DMA_BUF_SAMPLES * static_cast<uint32_t>(ADC_OVERSAMPLE))
 
 /** PCM1808 DMA: 240 stereo frames × 2 slots = 480 uint32 words / 5 ms block. */
 #define APP_PCM1808_DMA_FRAMES      240u
 #define APP_PCM1808_DMA_BUF_COUNT   2u
 
 /**
- * Extra digital gain after 24→16 conversion on the PCM1808 path (integer
- * multiply + clamp). 1 = unity. Does not affect the bit-exact format helper
- * used by host unit tests. Override: {@code -DPCM1808_PCM_GAIN=N}.
+ * Extra digital gain on the PCM1808 path when DSP bypass is enabled (float
+ * full-scale × gain before PCM24 quantize). 1 = unity. Does not affect the
+ * bit-exact format helper used by host unit tests.
+ * Override: {@code -DPCM1808_PCM_GAIN=N}.
  */
 #ifndef PCM1808_PCM_GAIN
 #define PCM1808_PCM_GAIN            1
@@ -64,17 +69,19 @@
 #endif
 
 /*
- * Repeat each mono sample this many times into the 48 kHz USB ring.
- * Empirically the PCM1808 path was producing ~24 k frames/s (DMA ~100
- * blocks/s of 240 frames) — typically LRCK at 24 kHz from 512×fs straps
- * or half-rate MCLK. 2× upsample restores pitch and stops underrun holds.
- * Set to 1 if scope shows LRCK ≈ 48 kHz.
+ * Initial guess for how many times each PCM1808 frame is repeated into the
+ * 48 kHz USB ring (1 = 48 kHz, 256 fs straps, as built; 2 = codec at 24 kHz,
+ * 512 fs). Used only until the capture path has measured the real frame rate
+ * (about 1 s after start), after which the measured value wins. Setting it
+ * right avoids a brief pitch / underrun glitch on the first stream after
+ * boot. (It was 2 while the PIO dropped every other frame, which made a
+ * 48 kHz codec measure as 24 kHz.)
  */
 #ifndef PCM1808_OUTPUT_UPSAMPLE
-#define PCM1808_OUTPUT_UPSAMPLE     2
+#define PCM1808_OUTPUT_UPSAMPLE     1
 #endif
-#if PCM1808_OUTPUT_UPSAMPLE < 1
-#error "PCM1808_OUTPUT_UPSAMPLE must be >= 1"
+#if PCM1808_OUTPUT_UPSAMPLE < 1 || PCM1808_OUTPUT_UPSAMPLE > 2
+#error "PCM1808_OUTPUT_UPSAMPLE must be 1 or 2"
 #endif
 
 /**
@@ -95,9 +102,10 @@
 #endif
 
 /**
- * Multiplier from centered ADC counts to PCM16 (no AGC).
- * 16 maps the full ±2048 ADC span onto ±32768 (unity). Values &gt; 16 boost
- * quiet ticks but clip earlier. Override: {@code -DADC_PCM_SCALE=N}.
+ * Multiplier from centered ADC counts in the historical 16-bit domain (no AGC).
+ * Applied then left-shifted 8 bits into PCM24. 16 maps ±2048 onto ±32768
+ * before the shift (unity into 24-bit). Values > 16 boost quiet ticks but
+ * clip earlier. Override: {@code -DADC_PCM_SCALE=N}.
  */
 #ifndef ADC_PCM_SCALE
 #define ADC_PCM_SCALE               48
@@ -112,18 +120,11 @@
 #define ADC_LPF_SHIFT               0
 #endif
 
-/** Occupancy targets for optional 47/48/49 samples-per-USB-frame steering. */
-#define APP_PKT_SAMPLES_MIN         47u
-#define APP_PKT_SAMPLES_NOM         48u
-#define APP_PKT_SAMPLES_MAX         49u
-
 /**
- * When 1, {@link audio_ring_packet_samples} always returns 48 (hosts that
- * dislike variable ISO sizes).
+ * Samples pushed to TinyUSB per 1 ms software frame. ISO packet sizing
+ * (47/48/49) is done by TinyUSB flow control ({@code CFG_TUD_AUDIO_EP_IN_FLOW_CONTROL}).
  */
-#ifndef APP_FIXED_PACKET_48
-#define APP_FIXED_PACKET_48         0
-#endif
+#define APP_PKT_SAMPLES_NOM         48u
 
 #ifndef DIAG_UART
 #define DIAG_UART                   0
@@ -133,7 +134,29 @@
 #define DIAG_UART_BAUD              115200
 #endif
 
-/** USB CDC (Serial) diagnostic dump; on by default for bench bring-up. */
+/**
+ * Compile-time: build the legacy serial (CDC) command-line interface and the
+ * periodic {@code Serial} diagnostic dump. Set to 1 only by the {@code [cli]}
+ * section of platformio.ini (the {@code *_cli} envs); default 0 (plan §5.7).
+ * The CDC interface itself is present in every build.
+ */
+#ifndef TG_SERIAL_CLI
+#define TG_SERIAL_CLI 0
+#endif
+
+/**
+ * Compile-time: allow CDC ({@code Serial}) diagnostic dump lines when the
+ * runtime print flag is on ({@code diag on} in the CLI). Prints start
+ * disabled; counters still accumulate either way.
+ */
 #ifndef DIAG_CDC
 #define DIAG_CDC                    1
+#endif
+
+/**
+ * Nonblocking TL071 / 8 V rail warm-up after TPS22918 enable (milliseconds).
+ * Provisional — measure rails before treating as final.
+ */
+#ifndef PREAMP_SETTLE_MS
+#define PREAMP_SETTLE_MS            50u
 #endif
