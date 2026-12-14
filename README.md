@@ -1,6 +1,11 @@
 # Timegrapher Stand — USB Microphone Firmware
 
-PlatformIO firmware for an RP2350/RP2354 board (RP2040 / original Pico envs removed) that enumerates as a **USB Audio Class 2 mono microphone** and streams 48 kHz signed **24-bit** PCM (3-byte LE) from one of:
+## Important Disclosure 
+This firmware is very much a product of AI assisted development tools.  I'm not going to sit here and pretend I wrote this code.  This was an exploratory project to see what was possible with the hardware and tools.  I feel it is important to disclose the origin, so there is no confusion. 
+
+## Background
+
+PlatformIO firmware for an RP2350/RP2354 board that enumerates as a **USB Audio Class 2 mono microphone** and streams 48 kHz signed 16-bit PCM from either:
 
 - **ADC** — onboard SAR ADC via FIFO + DMA (prototype path for watch-tick capture)
 - **PCM1808** — external 24-bit I²S ADC via PIO + DMA, through the float DSP graph (event detect, beat rate / beat error / amplitude)
